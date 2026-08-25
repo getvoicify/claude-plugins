@@ -82,14 +82,73 @@ rebases exactly once onto the `main` its predecessor just produced. Pass
 dispatching the wave in parallel (this is also the automatic behavior when
 the driving harness has no subagent support).
 
+## Slices
+
+A child issue no longer maps to exactly one pull request. It is driven to a
+sequence of **slices** — small, independently mergeable PRs cut from a planned
+list in the child's pin — instead of one large diff. Children do not get
+smaller under this model: sizing stays ≤ ~1 day of driving *per child*, not
+per PR, and a child now yields as many PRs as its slice plan needs. A
+one-slice plan (`N == 1`) is legal and is exactly today's single-PR behavior.
+
+**The ledger.** Slice state lives in a single machine-parseable comment on the
+child issue, delimited by `<!-- epic:slices v1 -->` / `<!-- /epic:slices -->`
+and parsed by `slices.py`. Each row is one of three states: `[x] k. … — #<pr>
+MERGED` (landed — immutable history), `[>] k. … — #<pr> OPEN` or bare `[>] k.
+…` with no PR (in flight — a drive owns it right now, whether mid-review or
+mid-implementation), `[ ] k. …` (not started, idle). Rows must appear
+merged-then-at-most-one-in-flight-then-not-started; anything else is
+unparseable and the child parks rather than being guessed at.
+
+**Branch naming.** Slice `k` of child `<n>` is branch
+`${worktree_prefix}-<n>-s<k>-<slug>`, cut from freshly-fetched `origin/main`
+once slice `k-1` merges. This is why `schedule.py` and `status.py` both take a
+required `--worktree-prefix` flag now (see [Scripts](#scripts) below) — they
+need it to recognize a child's slice PRs by branch pattern. Recognition
+requires two independent signals to hold together: the branch matches
+`^{worktree_prefix}-{child}-s(\d+)-` AND the PR body contains `Part of #<n>`
+(non-final slices) or `Closes #<n>` (the final slice) — a stray branch that
+merely looks like a slice is never adopted on pattern alone.
+
+**`pr_budget`** is the mechanical diff-size backstop behind the slice seams —
+new `epic.yaml` block, overridable per-epic in `epic-config`:
+
+```yaml
+pr_budget:
+  max_non_test_lines: 400
+  test_globs:    ["tests/**", "**/*_test.py", "**/test_*.py", "**/*.test.ts"]
+  exclude_globs: ["*.lock", "**/__snapshots__/**", "**/generated/**"]
+```
+
+An absent block, or an absent key within it, falls back to the built-in
+defaults shown above; `config.py`'s `resolve_pr_budget(epic_budget,
+repo_budget)` merges the block **per key**, precedence epic-config > repo
+`.agents/epic.yaml` > built-in defaults — an epic overriding only
+`max_non_test_lines` keeps the repo's `test_globs`/`exclude_globs` rather than
+discarding them. The resolved values (default or overridden) always appear in
+`config.py`'s JSON output, so the fallback is never silent.
+
+Glob matching is `fnmatch`, whose `*` crosses `/` — write `*.lock`, **not**
+`**/*.lock`: `fnmatch("poetry.lock", "**/*.lock")` is `False` (the pattern
+needs a literal `/`), so a root-level lockfile would NOT be excluded and would
+silently count toward the budget. The shipped `**/__snapshots__/**` and
+`**/generated/**` deliberately match only *nested* directories, since
+broadening either risks excluding real source and making the budget looser
+than intended.
+
+**Interactive `next`/`<child#>` drives one slice per invocation** and stops,
+reporting `slice k/N` plus the ledger; `run` loops through a child's whole
+slice sequence unattended, the same way it already loops through whole
+children.
+
 ## Scripts
 
-`epic/skills/epic/SKILL.md` shells out to nine modules under `epic/scripts/`
-instead of re-deriving their algorithms in prose. Eight of the nine are
+`epic/skills/epic/SKILL.md` shells out to ten modules under `epic/scripts/`
+instead of re-deriving their algorithms in prose. Nine of the ten are
 pure-Python CLIs; `gh.py` is a library — the sole module that shells out to
-`gh`/`git` on the other eight's behalf (see
+`gh`/`git` on the other nine's behalf (see
 [github-graphql.md](skills/epic/references/github-graphql.md) for the queries
-the GraphQL-issuing scripts run). The eight CLIs follow the same exit-code
+the GraphQL-issuing scripts run). The nine CLIs follow the same exit-code
 convention:
 **`0`** success, **`1`** a definite negative answer the driver acts on
 (violations found, requirements unmet, a stall/no-progress signal), **`2`** a
@@ -98,15 +157,16 @@ usage/config error — except where noted below, since not every script has a
 
 | Script | What it does | Invocation | Exit codes |
 |---|---|---|---|
-| `config.py` | Resolves the two-layer epic config (the epic-config block + the target repo's epic.yaml) into one JSON object | `python3 epic/scripts/config.py --epic <epic#> --repo <owner/name>` | `0` resolved; `2` config/parse error (bad YAML, invalid prefix, no project number, `gh` failure) — never returns `1` |
-| `preflight.py` | Checks the HARD worktree constraints: prefix validity, an already-existing worktree, the concurrency cap, a nested or detached/`main` start | `python3 epic/scripts/preflight.py --prefix <prefix> --child <n> --max-concurrent <n>` | `0` no violations; `1` one or more violations found; `2` `gh`/git error |
-| `schedule.py` | Computes the runnable wave, the FIFO merge queue, and any halt reason from live sub-issue, blocker, and PR state | `python3 epic/scripts/schedule.py --epic <epic#> --repo <owner/name> [--max-parallel <n>]` (`--max-parallel` defaults to 3) | `0` no halt reason; `1` a halt reason is present; `2` `gh` error |
+| `config.py` | Resolves the two-layer epic config (the epic-config block + the target repo's epic.yaml) into one JSON object, including the merged `pr_budget` block (see [Slices](#slices)) | `python3 epic/scripts/config.py --epic <epic#> --repo <owner/name>` | `0` resolved; `2` config/parse error (bad YAML, invalid prefix, malformed `pr_budget`, no project number, `gh` failure) — never returns `1` |
+| `preflight.py` | Checks the HARD worktree constraints: prefix validity, an already-existing worktree (except the child's own slice `k-1` or slice `k` branch when `--slice k>=2` — the expected reuse path), the concurrency cap, a nested or detached/`main` start | `python3 epic/scripts/preflight.py --prefix <prefix> --child <n> --max-concurrent <n> [--slice <k>]` (`--slice` defaults to 1) | `0` no violations; `1` one or more violations found; `2` `gh`/git error |
+| `schedule.py` | Computes the runnable wave, the FIFO merge queue, and any halt reason from live sub-issue, blocker, PR, and slice-ledger state (an incomplete ledger whose next row is in flight holds a slot without re-entering the wave; `ledger_errors` reports any unparseable ledger) | `python3 epic/scripts/schedule.py --epic <epic#> --repo <owner/name> --worktree-prefix <prefix> [--max-parallel <n>]` (`--worktree-prefix` required — see [Slices](#slices); `--max-parallel` defaults to 3) | `0` no halt reason; `1` a halt reason is present; `2` `gh` error |
+| `slices.py` | Parses a child issue's slice ledger comment, reports the next non-merged slice and completion, and (with `--budget-base <ref>`) the diff-size budget against that ref, partitioned by `test_globs`/`exclude_globs` — read-only, never mutates. See [Slices](#slices) | `python3 epic/scripts/slices.py --repo <owner/name> --child <n> [--budget-base <ref>] [--max-non-test-lines <n>] [--test-glob <pattern> ...] [--exclude-glob <pattern> ...]` | `0` payload printed; `1` ledger **missing** (the caller synthesizes one); `2` ledger **unparseable**, or a `gh`/git error (the caller parks) |
 | `mergeability.py` | Derives the complete unmet-merge-requirement set for a PR (draft, behind/dirty, failing or missing checks, unresolved threads, review decision) — the sole gating authority, see [github-graphql.md](skills/epic/references/github-graphql.md) | `python3 epic/scripts/mergeability.py --repo <owner/name> --pr <pr#>` | `0` clean/mergeable; `1` requirements unmet; `2` `gh` error |
 | `pr_watch.py` | One tick of a PR watch: reports any activity (head, checks, reviews, threads, comments) or how long until the next tick. Never sleeps, never expires | `python3 epic/scripts/pr_watch.py --repo <owner/name> --pr <pr#> [--reset-backoff\|--resume-backoff] [--state-dir <dir>] [--stop]` | `0` activity observed, PR closed, or watch stopped; `1` no activity yet — schedule the next tick at `next_tick_in_s`; `2` eight consecutive `gh` failures |
-| `status.py` | Reports epic completion, Project-field drift, live PR watches (`watches[]`: child, PR, `quiet_s`, `last_activity`), and (with `--sweep-plan`) which worktrees are safe to remove — read-only, never mutates | `python3 epic/scripts/status.py --epic <epic#> --repo <owner/name> [--sweep-plan]` | `0` always (the report itself carries the finding); `2` `gh` error — never returns `1` |
+| `status.py` | Reports epic completion, Project-field drift, slice-ledger drift (`slice_drift`), live PR watches (`watches[]`: child, PR, `quiet_s`, `last_activity`), and (with `--sweep-plan`) which worktrees are safe to remove — read-only, never mutates | `python3 epic/scripts/status.py --epic <epic#> --repo <owner/name> --worktree-prefix <prefix> [--sweep-plan]` (`--worktree-prefix` required — see [Slices](#slices)) | `0` always (the report itself carries the finding); `2` `gh` error — never returns `1` |
 | `converge.py` | Compares two rounds of review findings and reports whether the blocking set converged, made progress, or made none | `python3 epic/scripts/converge.py --prev <path> --curr <path>` | `0` `converged` or `progress`; `1` `no_progress` this round (two consecutive `1`s across driver invocations is the STALL signal); `2` file/JSON read error |
 | `verify_pin.py` | Classifies every `verified:`/`assumption:` claim in a context pin against the actual repo source at the pinned ref | `python3 epic/scripts/verify_pin.py --pin <path> [--repo <owner/name>]` (`--repo` resolves from the cwd's `origin` remote when omitted) | `0` no claim is stale; `1` at least one claim is stale; `2` the pin file can't be read |
-| `gh.py` | The sole I/O boundary: every `gh`/`git` shell-out anywhere in `epic/scripts/` goes through this module | n/a — library only, no `argparse`/`main()`; imported by the other eight scripts | n/a |
+| `gh.py` | The sole I/O boundary: every `gh`/`git` shell-out anywhere in `epic/scripts/` goes through this module | n/a — library only, no `argparse`/`main()`; imported by the other nine scripts | n/a |
 
 ## Defaults
 
