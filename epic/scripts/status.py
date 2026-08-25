@@ -99,12 +99,19 @@ def slice_drift(children):
             continue
 
         pr = child.get("pr") or {}
-        match = _TITLE_SLICE_RE.match(pr.get("title") or "")
-        if match:
-            nxt = slices_mod.next_slice(rows)
-            expected = (nxt["index"] if nxt else len(rows), len(rows))
-            if (int(match.group("k")), int(match.group("n"))) != expected:
-                drift.append({"child": child["number"], "kind": "title-ledger-mismatch"})
+        # Restricted to an OPEN slice PR (spec, "Status and drift"):
+        # `select_child_pr` falls back to the highest slice number once no
+        # OPEN PR exists, so after every non-final slice merges the
+        # representative PR is the MERGED prior slice's PR, still titled for
+        # the slice that just landed — comparing that title against
+        # `next_slice` would false-fire on every between-slices child.
+        if pr.get("state") == "OPEN":
+            match = _TITLE_SLICE_RE.match(pr.get("title") or "")
+            if match:
+                nxt = slices_mod.next_slice(rows)
+                expected = (nxt["index"] if nxt else len(rows), len(rows))
+                if (int(match.group("k")), int(match.group("n"))) != expected:
+                    drift.append({"child": child["number"], "kind": "title-ledger-mismatch"})
     return drift
 
 

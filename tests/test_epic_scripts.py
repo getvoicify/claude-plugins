@@ -1028,6 +1028,28 @@ def test_slice_drift_accepts_a_matching_pr_title():
     assert status.slice_drift(kids) == []
 
 
+def test_slice_drift_ignores_a_title_mismatch_on_a_merged_representative_pr():
+    """Final-review fix 1 (merge-blocking): `select_child_pr` falls back to the
+    highest slice number when no OPEN PR exists, so after every non-final
+    slice merges the child's representative PR is the MERGED `s1` PR still
+    titled `[1/2]` while `next_slice` has already moved on to slice 2. Built
+    with the state production actually produces (a MERGED, not absent,
+    representative PR) — unlike the fixture at
+    test_slice_drift_flags_a_pr_title_that_disagrees_with_the_ledger, which
+    only ever exercises an OPEN PR. The spec restricts the title check to an
+    OPEN slice PR; a MERGED representative PR must never be compared against
+    the ledger at all."""
+    kids = [child(9, 0, status="Todo",
+                  pr={"number": 50, "state": "MERGED", "title": "[1/2] auth model"},
+                  slices=[
+                      {"index": 1, "slug": "a", "summary": "first",
+                       "state": "merged", "pr": 50},
+                      {"index": 2, "slug": "b", "summary": "second",
+                       "state": "todo", "pr": None},
+                  ])]
+    assert status.slice_drift(kids) == []
+
+
 def test_slice_drift_ignores_children_without_a_ledger():
     assert status.slice_drift([child(9, 0, status="Done", state="CLOSED")]) == []
 
