@@ -35,7 +35,7 @@ The epic issue is NOT moved; `epic-config.repo` records where it lives.
    If NEITHER a parseable (non-slim) body NOR a backup comment is present, STOP with a
    diagnostic — do not proceed and risk destroying unrecoverable state.
 2. Parse the legacy `epic-config` YAML block strictly (pyyaml via sandbox runner).
-   Carry forward: `worktree_prefix`, `spec`, `runbook`, `custom_gates`, and optional `project`. Map
+   Carry forward: `worktree_prefix`, `spec`, `runbook`, `custom_gates`, `pr_budget`, and optional `project`. Map
    `children_source`:
    - `task-list` → parse `- [ ] #NNN` / `- [x] #NNN` lines (the `#NNN` is the child;
      `[x]` = operator considered it done).
@@ -73,7 +73,7 @@ for the slim config (default: the repo the epic lives in).
      present — a crash between rewrite and backup would lose the legacy edges/ticks
      irrecoverably, so the order is non-negotiable.
    - ONLY THEN rewrite the body: replace the fat `epic-config` with the slim schema
-     (`epic`, `repo`, `docs_repo`, `worktree_prefix`, `spec`, `runbook`, `custom_gates`, and optional `project`)
+     (`epic`, `repo`, `docs_repo`, `worktree_prefix`, `spec`, `runbook`, `custom_gates`, `pr_budget`, and optional `project`)
      — carry `project: <n>` in the slim config when the epic tracks a board whose
      number is not the repo's `planning.project`, so future `/epic` runs resolve the
      same project (D4 order: `epic-config.project` → `planning.project` → STOP);

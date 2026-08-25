@@ -38,15 +38,26 @@ created on GitHub until the operator approves the full breakdown in phase 4.
 ## Phase 2 — Converge (shape the work)
 
 1. Agree the scope boundary: in / out / later.
-2. Break the work into children, each: a crisp deliverable, one repo, mergeable as a
-   single PR, TDD-able, sized ≤ ~1 day of driving. Cross-repo epics are normal —
+2. Break the work into children, each: one repo, one coherent deliverable, TDD-able,
+   sized ≤ ~1 day of driving, with at least one plausible slice seam. Children do
+   not get smaller under this model — sizing is per child, not per PR; a child now
+   yields as many PRs as its slice plan needs. Cross-repo epics are normal —
    contract-first ordering (e.g. API child blocks mobile/web children consuming it).
-3. Draw the dependency graph (these become native blocked-by relations — keep it a
+3. For each child, identify the seam its slice plan would use. Ordered; first
+   applicable seam wins: mechanism before behaviour (land inert plumbing, data, or
+   instrumentation first, then the small PR that switches behaviour onto it); per
+   layer (schema, then repository, then service, then route); per call site; per
+   independent bug; pure-helper extraction, separate from its use. Docs/config
+   changes are separated from code changes. A one-slice plan (`N == 1`) is legal —
+   the child only needs a *plausible* seam, not one it is forced to exercise.
+4. Draw the dependency graph (these become native blocked-by relations — keep it a
    DAG, prefer shallow). Assign Priority (P0 = blocks the epic, P1 = core, P2 = nice).
-4. For each child, check the target repo's `.agents/epic.yaml` gate catalog (to read
+5. For each child, check the target repo's `.agents/epic.yaml` gate catalog (to read
    the config, check `.agents/epic.yaml` first, then `.claude/epic.yaml`): tag the
    `custom_gates` whose `required_when` will match (e.g. migrations →
    `db-migration-safety`; iOS-touching → `ios-simulator-smoke`; UI → `axe-a11y-audit`).
+   The repo's `pr_budget`, if set, is the mechanical diff-size backstop behind the
+   sizing above — see the `epic-config` schema in Phase 5 for its keys and defaults.
 
 ## Phase 3 — Draft (spec + runbook)
 
@@ -71,7 +82,8 @@ supported, otherwise run sequentially inline:
 - **Reality pin**: every load-bearing claim checked against the implicated repos'
   actual code — file paths, module names, API contracts, flag names, toolchain
   commands, "X already does Y" assertions. Cite file:line for each verdict.
-- **Decomposition**: children crisply sized (≤ ~1 day, one repo, one PR), DAG sound
+- **Decomposition**: children crisply sized (≤ ~1 day, one repo), each cuttable at
+  a mechanism/behaviour seam (see Phase 2 step 3's ordered heuristics), DAG sound
   (no hidden cross-child coupling, contract-first ordering holds), nothing missing
   that the spec's success criteria require, gates tagged per each repo's catalog.
 - **Executability**: the runbook's per-child recipe is drivable by a session that
@@ -114,7 +126,26 @@ operator can override). Require explicit approval. Any edit → update and re-pr
    spec: <docs.spec_dir>/<file>.md
    runbook: <docs.runbook_dir>/<file>.md
    custom_gates: [<union of children's gates>]
+   pr_budget: # optional — omit for built-in defaults
+     max_non_test_lines: <int, default 400>
+     test_globs: [<fnmatch patterns, default "tests/**", "**/*_test.py", "**/test_*.py", "**/*.test.ts">]
+     exclude_globs: [<fnmatch patterns, default "*.lock", "**/__snapshots__/**", "**/generated/**">]
    ```
+
+   `pr_budget` is a diff-size backstop on top of the slice seams from Phase 2 step
+   3. Omit the block, or any of its three keys, to fall back to the built-in
+   defaults shown above — `config.py`'s `resolve_pr_budget` merges it **per key**
+   against the target repo's `.agents/epic.yaml` `pr_budget` (if any), with
+   precedence epic-config > repo `epic.yaml` > built-in defaults, so overriding
+   only `max_non_test_lines` here keeps the repo's `test_globs`/`exclude_globs`
+   rather than discarding them; the resolved values always appear in `config.py`'s
+   JSON output, so nothing is silently defaulted without being reported. Glob
+   matching is `fnmatch`, whose `*` crosses `/`: write `*.lock`, not `**/*.lock` —
+   `fnmatch("poetry.lock", "**/*.lock")` is `False` (the pattern needs a literal
+   `/`), so a root-level lockfile would NOT be excluded and would count toward the
+   budget. The shipped `**/__snapshots__/**` and `**/generated/**` deliberately
+   match only *nested* directories — broadening either risks excluding real source
+   and making the budget looser than intended.
 
    Create, then immediately `gh issue edit` to backfill `epic:` with the real number.
    Tag with the Epic issue type if the org has one (skip silently if not).
