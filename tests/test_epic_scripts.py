@@ -3346,3 +3346,111 @@ def test_budget_treats_binary_files_as_zero_lines():
 def test_budget_ignores_blank_and_malformed_lines():
     out = slices.budget("\n5\t0\tsrc/a.py\ngarbage\n")
     assert out["non_test_lines"] == 5
+
+
+# --- slices.py: find_ledger_comment, _fetch_comments, main -----------------
+
+
+def test_find_ledger_comment_picks_the_most_recent_block():
+    comments = [
+        {"id": "c1", "body": ledger("- [ ] 1. `a` — first"), "createdAt": "2026-01-01T00:00:00Z"},
+        {"id": "c2", "body": "the pin", "createdAt": "2026-01-02T00:00:00Z"},
+        {"id": "c3", "body": ledger("- [x] 1. `a` — first — #1 MERGED"),
+         "createdAt": "2026-01-03T00:00:00Z"},
+    ]
+    assert slices.find_ledger_comment(comments)["id"] == "c3"
+
+
+def test_find_ledger_comment_returns_none_when_absent():
+    assert slices.find_ledger_comment([{"id": "c1", "body": "pin", "createdAt": "x"}]) is None
+
+
+def test_slices_main_prints_payload_and_exits_zero(monkeypatch, capsys):
+    body = ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [ ] 2. `b` — second",
+    )
+    monkeypatch.setattr(
+        slices.gh, "run_json",
+        lambda args, cwd=None: {"comments": [
+            {"id": "c1", "body": body, "createdAt": "2026-01-01T00:00:00Z"},
+        ]},
+    )
+    assert slices.main(["--repo", "o/n", "--child", "12"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["complete"] is False
+    assert out["total"] == 2
+    assert out["merged"] == 1
+    assert out["next"] == {"index": 2, "slug": "b", "state": "todo", "pr": None}
+
+
+def test_slices_main_exits_one_when_no_ledger(monkeypatch, capsys):
+    monkeypatch.setattr(
+        slices.gh, "run_json",
+        lambda args, cwd=None: {"comments": [{"id": "c1", "body": "pin", "createdAt": "x"}]},
+    )
+    assert slices.main(["--repo", "o/n", "--child", "12"]) == 1
+    assert json.loads(capsys.readouterr().out)["ledger"] == "missing"
+
+
+def test_slices_main_exits_two_on_unparseable_ledger(monkeypatch, capsys):
+    monkeypatch.setattr(
+        slices.gh, "run_json",
+        lambda args, cwd=None: {"comments": [
+            {"id": "c1", "body": ledger("- [ ] 1. `a` — first", "- [>] 2. `b` — second"),
+             "createdAt": "x"},
+        ]},
+    )
+    assert slices.main(["--repo", "o/n", "--child", "12"]) == 2
+    assert "error" in json.loads(capsys.readouterr().out)
+
+
+def test_slices_main_exits_two_on_gherror(monkeypatch, capsys):
+    def boom(args, cwd=None):
+        raise gh.GhError(1, "gh exploded")
+
+    monkeypatch.setattr(slices.gh, "run_json", boom)
+    assert slices.main(["--repo", "o/n", "--child", "12"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"] == "gh exploded"
+
+
+def test_slices_main_reports_complete_ledger(monkeypatch, capsys):
+    monkeypatch.setattr(
+        slices.gh, "run_json",
+        lambda args, cwd=None: {"comments": [
+            {"id": "c1", "body": ledger("- [x] 1. `a` — first — #1 MERGED"), "createdAt": "x"},
+        ]},
+    )
+    assert slices.main(["--repo", "o/n", "--child", "12"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["complete"] is True
+    assert out["next"] is None
+
+
+def test_slices_main_reports_budget_when_base_given(monkeypatch, capsys):
+    monkeypatch.setattr(
+        slices.gh, "run_json",
+        lambda args, cwd=None: {"comments": [
+            {"id": "c1", "body": ledger("- [>] 1. `a` — first"), "createdAt": "x"},
+        ]},
+    )
+    monkeypatch.setattr(
+        slices.gh, "run_git",
+        lambda args, cwd=None: "500\t0\tsrc/big.py",
+    )
+    assert slices.main(["--repo", "o/n", "--child", "12",
+                        "--budget-base", "origin/main"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["budget"]["over_budget"] is True
+    assert out["budget"]["non_test_lines"] == 500
+
+
+def test_slices_main_omits_budget_without_a_base(monkeypatch, capsys):
+    monkeypatch.setattr(
+        slices.gh, "run_json",
+        lambda args, cwd=None: {"comments": [
+            {"id": "c1", "body": ledger("- [>] 1. `a` — first"), "createdAt": "x"},
+        ]},
+    )
+    assert slices.main(["--repo", "o/n", "--child", "12"]) == 0
+    assert json.loads(capsys.readouterr().out)["budget"] is None
