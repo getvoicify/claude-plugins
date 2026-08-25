@@ -110,7 +110,12 @@ def render(rows):
     """Render rows back to a full delimited ledger block."""
     lines = [LEDGER_OPEN]
     for row in rows:
-        if "\n" in row["summary"] or _BAD_SUMMARY_RE.search(row["summary"]):
+        stripped = row["summary"].strip()
+        if (
+            row["summary"] != stripped
+            or "\n" in row["summary"]
+            or _BAD_SUMMARY_RE.search(stripped)
+        ):
             raise LedgerError(
                 f"slice {row['index']} summary would not round-trip: {row['summary']!r}"
             )

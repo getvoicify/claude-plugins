@@ -3169,3 +3169,27 @@ def test_replace_todo_tail_rejects_an_amendment_that_empties_the_ledger():
     rows = slices.parse(ledger("- [ ] 1. `a` — first", "- [ ] 2. `b` — second"))
     with pytest.raises(LedgerError):
         slices.replace_todo_tail(rows, [])
+
+
+def test_render_rejects_a_pr_tail_hidden_by_trailing_whitespace():
+    """parse() strips the line, so trailing space would turn this back into a
+    real PR tail — the guard must run on the stripped summary."""
+    rows = [{"index": 1, "slug": "z", "summary": "tidy up — #3 OPEN ",
+             "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_rejects_a_summary_with_trailing_whitespace():
+    rows = [{"index": 1, "slug": "z", "summary": "tidy up ",
+             "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_rejects_an_in_flight_summary_that_would_fabricate_a_pr():
+    """Without the guard this round-trips SILENTLY with pr=3 invented."""
+    rows = [{"index": 1, "slug": "z", "summary": "wait — #3 OPEN ",
+             "state": "in_flight", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
