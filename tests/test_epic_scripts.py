@@ -3224,3 +3224,64 @@ def test_render_rejects_an_interior_carriage_return():
     rows = [{"index": 1, "slug": "z", "summary": "a\rb", "state": "todo", "pr": None}]
     with pytest.raises(LedgerError):
         slices.render(rows)
+
+
+def test_next_slice_returns_first_non_merged():
+    rows = slices.parse(ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [ ] 2. `b` — second",
+        "- [ ] 3. `c` — third",
+    ))
+    assert slices.next_slice(rows)["slug"] == "b"
+
+
+def test_next_slice_returns_none_when_all_merged():
+    rows = slices.parse(ledger("- [x] 1. `a` — first — #1 MERGED"))
+    assert slices.next_slice(rows) is None
+
+
+def test_is_complete_true_only_when_every_slice_merged():
+    done = slices.parse(ledger("- [x] 1. `a` — first — #1 MERGED"))
+    partial = slices.parse(ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [ ] 2. `b` — second",
+    ))
+    assert slices.is_complete(done) is True
+    assert slices.is_complete(partial) is False
+
+
+def test_is_dispatchable_true_when_next_row_is_todo():
+    rows = slices.parse(ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [ ] 2. `b` — second",
+    ))
+    assert slices.is_dispatchable(rows) is True
+    assert slices.holds_slot(rows) is False
+
+
+def test_holds_slot_true_when_next_row_is_in_flight_with_pr():
+    rows = slices.parse(ledger("- [>] 1. `a` — first — #7 OPEN"))
+    assert slices.holds_slot(rows) is True
+    assert slices.is_dispatchable(rows) is False
+
+
+def test_holds_slot_true_when_next_row_is_in_flight_without_pr():
+    """A drive mid-implementation owns the slice just as much as an open PR
+    does. This is the double-dispatch guard."""
+    rows = slices.parse(ledger("- [>] 1. `a` — first"))
+    assert slices.holds_slot(rows) is True
+    assert slices.is_dispatchable(rows) is False
+
+
+def test_complete_ledger_is_neither_dispatchable_nor_holding():
+    rows = slices.parse(ledger("- [x] 1. `a` — first — #1 MERGED"))
+    assert slices.is_dispatchable(rows) is False
+    assert slices.holds_slot(rows) is False
+
+
+def test_single_slice_ledger_is_valid_and_completes():
+    rows = slices.parse(ledger("- [ ] 1. `only` — the whole child"))
+    assert slices.is_complete(rows) is False
+    assert slices.is_dispatchable(rows) is True
+    merged = slices.parse(ledger("- [x] 1. `only` — the whole child — #9 MERGED"))
+    assert slices.is_complete(merged) is True

@@ -180,3 +180,34 @@ def replace_todo_tail(rows, new_tail):
     out = _renumber([*kept, *added])
     _validate(out)
     return out
+
+
+def next_slice(rows):
+    """The first non-merged slice, or None when every slice has merged."""
+    for row in rows:
+        if row["state"] != "merged":
+            return row
+    return None
+
+
+def is_complete(rows):
+    """True when every slice has merged."""
+    return next_slice(rows) is None
+
+
+def is_dispatchable(rows):
+    """True when the next non-merged slice is not-started.
+
+    No drive owns it, so the scheduler may put the child in a wave.
+    """
+    nxt = next_slice(rows)
+    return nxt is not None and nxt["state"] == "todo"
+
+
+def holds_slot(rows):
+    """True when a drive owns the next slice — open PR or mid-implementation.
+
+    Such a child consumes a max_parallel slot and must NOT re-enter the wave.
+    """
+    nxt = next_slice(rows)
+    return nxt is not None and nxt["state"] == "in_flight"
