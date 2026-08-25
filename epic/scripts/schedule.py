@@ -139,7 +139,7 @@ _PR_MAP_QUERY = """
 query($owner:String!,$name:String!){
   repository(owner:$owner,name:$name){
     pullRequests(first:100, orderBy:{field:UPDATED_AT, direction:DESC}){
-      nodes{ number state headRefName closingIssuesReferences(first:100){nodes{number}} }
+      nodes{ number state headRefName body closingIssuesReferences(first:100){nodes{number}} }
     }
   }
 }
@@ -188,24 +188,80 @@ def _fetch_children(repo, epic):
     return children
 
 
-def _fetch_pr_map(repo):
-    """Most-recently-updated PR that closes each child issue number."""
+def discover_slice_prs(prs, prefix, child):
+    """`(slice_number, pr)` for every PR recognized as a slice of `child`.
+
+    Recognition requires BOTH signals: the branch encodes the child and slice
+    number, AND the body back-references the child issue. Non-final slices say
+    `Part of #<n>` precisely so they do NOT close the issue, which means
+    `closingIssuesReferences` cannot find them — this is its replacement, and
+    two signals keep it fail-closed. A stray branch that merely looks like a
+    slice is not adopted, and a slice PR whose body was mangled is not dropped
+    into the wrong child.
+    """
+    branch_re = re.compile(
+        rf"^{re.escape(prefix)}-{child}-s(?P<k>\d+)-"
+    )
+    body_re = re.compile(rf"\b(?:Part of|Closes)\s+#{child}\b", re.IGNORECASE)
+
+    found = []
+    for pr in prs:
+        match = branch_re.match(pr.get("headRefName") or "")
+        if not match:
+            continue
+        if not body_re.search(pr.get("body") or ""):
+            continue
+        found.append((int(match.group("k")), pr))
+    return found
+
+
+def select_child_pr(slice_prs):
+    """Which discovered slice PR fills the child's single `pr` slot.
+
+    An OPEN slice PR always wins; otherwise the highest slice number. Everything
+    downstream — `became_ready_at`, `merge_queue`, `halt_reason`, `in_flight` —
+    reads that one slot, so getting this precedence wrong double-dispatches a
+    child that is actually mid-review.
+    """
+    if not slice_prs:
+        return None
+    open_prs = [(k, pr) for k, pr in slice_prs if pr.get("state") == "OPEN"]
+    return max(open_prs or slice_prs, key=lambda pair: pair[0])[1]
+
+
+def _fetch_pr_map(repo, prefix, children):
+    """The PR that represents each child: its open slice PR if it has one,
+    otherwise its highest slice PR, otherwise the most-recently-updated PR
+    that closes it.
+
+    Slice PRs are checked FIRST because a non-final slice deliberately does not
+    close its issue, so the closing map cannot see it at all.
+    """
     owner, name = repo.split("/")
     data = gh.graphql(_PR_MAP_QUERY, owner=owner, name=name)
     prs = data["repository"]["pullRequests"]["nodes"]
+
     mapping = {}
+    for child in children:
+        chosen = select_child_pr(discover_slice_prs(prs, prefix, child))
+        if chosen is not None:
+            mapping[child] = chosen
+
     for pr in prs:
         for closes in (pr.get("closingIssuesReferences") or {}).get("nodes") or []:
             mapping.setdefault(closes["number"], pr)
     return mapping
 
 
-def _fetch_pr_maps(repos):
+def _fetch_pr_maps(repos_and_children, prefix):
     """PR maps keyed by repo — one `_fetch_pr_map` call per DISTINCT child
     repo, so a cross-repo epic's children each see PRs opened in their own
     repo instead of only the epic's home repo (a child homed elsewhere would
     otherwise never show a PR and re-enter the wave forever)."""
-    return {r: _fetch_pr_map(r) for r in sorted(set(repos))}
+    return {
+        repo: _fetch_pr_map(repo, prefix, sorted(children))
+        for repo, children in sorted(repos_and_children.items())
+    }
 
 
 _REQUIRED_CHECK_FAIL_PREFIXES = ("check-failing:", "check-missing:", "blocked-unexplained:")
@@ -349,11 +405,15 @@ def main(argv=None):
     parser.add_argument("--epic", type=int, required=True)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--max-parallel", type=int, default=3)
+    parser.add_argument("--worktree-prefix", required=True)
     args = parser.parse_args(argv)
 
     try:
         children = _fetch_children(args.repo, args.epic)
-        pr_maps = _fetch_pr_maps(c["repo"] for c in children)
+        by_repo = {}
+        for c in children:
+            by_repo.setdefault(c["repo"], set()).add(c["number"])
+        pr_maps = _fetch_pr_maps(by_repo, args.worktree_prefix)
         _populate_prs(children, pr_maps)
         parks = _fetch_parks(children)
     except gh.GhError as err:
