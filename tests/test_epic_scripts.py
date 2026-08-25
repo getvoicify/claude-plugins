@@ -13,7 +13,7 @@ from config import (
     validate_prefix,
 )
 from preflight import check
-from schedule import runnable, became_ready_at, merge_queue, halt_reason, park_signature
+from schedule import runnable, became_ready_at, merge_queue, halt_reason, park_signature, discover_slice_prs, select_child_pr
 from slices import LedgerError
 
 
@@ -3454,3 +3454,59 @@ def test_slices_main_omits_budget_without_a_base(monkeypatch, capsys):
     )
     assert slices.main(["--repo", "o/n", "--child", "12"]) == 0
     assert json.loads(capsys.readouterr().out)["budget"] is None
+
+
+def slice_pr(number, state, branch, body):
+    return {"number": number, "state": state, "headRefName": branch, "body": body}
+
+
+def test_discover_requires_both_branch_and_body_signals():
+    prs = [
+        slice_pr(1, "OPEN", "dark-mode-12-s1-model", "Part of #12"),
+        slice_pr(2, "OPEN", "dark-mode-12-s2-routes", "no back-reference here"),
+        slice_pr(3, "OPEN", "some-other-branch", "Part of #12"),
+    ]
+    assert [n for n, _ in discover_slice_prs(prs, "dark-mode", 12)] == [1]
+
+
+def test_discover_accepts_closes_as_the_back_reference():
+    prs = [slice_pr(9, "OPEN", "dark-mode-12-s3-final", "Closes #12")]
+    assert [n for n, _ in discover_slice_prs(prs, "dark-mode", 12)] == [3]
+
+
+def test_discover_ignores_another_childs_slices():
+    prs = [slice_pr(1, "OPEN", "dark-mode-13-s1-model", "Part of #13")]
+    assert discover_slice_prs(prs, "dark-mode", 12) == []
+
+
+def test_discover_does_not_confuse_child_12_with_child_120():
+    prs = [slice_pr(1, "OPEN", "dark-mode-120-s1-model", "Part of #120")]
+    assert discover_slice_prs(prs, "dark-mode", 12) == []
+
+
+def test_discover_returns_slice_number_from_the_branch():
+    prs = [slice_pr(7, "MERGED", "dark-mode-12-s4-wiring", "Part of #12")]
+    assert discover_slice_prs(prs, "dark-mode", 12)[0][0] == 4
+
+
+def test_select_child_pr_prefers_an_open_slice_pr_over_a_newer_merged_one():
+    """The existing map is built with setdefault over UPDATED_AT DESC, so a
+    merged s1 commented on after the open s2 would otherwise win the slot and
+    the child would read as between-slices and be double-dispatched."""
+    found = [
+        (1, slice_pr(101, "MERGED", "dark-mode-12-s1-model", "Part of #12")),
+        (2, slice_pr(102, "OPEN", "dark-mode-12-s2-routes", "Part of #12")),
+    ]
+    assert select_child_pr(found)["number"] == 102
+
+
+def test_select_child_pr_falls_back_to_highest_slice_number():
+    found = [
+        (1, slice_pr(101, "MERGED", "dark-mode-12-s1-model", "Part of #12")),
+        (2, slice_pr(102, "MERGED", "dark-mode-12-s2-routes", "Part of #12")),
+    ]
+    assert select_child_pr(found)["number"] == 102
+
+
+def test_select_child_pr_returns_none_when_nothing_discovered():
+    assert select_child_pr([]) is None

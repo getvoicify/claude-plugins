@@ -188,6 +188,47 @@ def _fetch_children(repo, epic):
     return children
 
 
+def discover_slice_prs(prs, prefix, child):
+    """`(slice_number, pr)` for every PR recognized as a slice of `child`.
+
+    Recognition requires BOTH signals: the branch encodes the child and slice
+    number, AND the body back-references the child issue. Non-final slices say
+    `Part of #<n>` precisely so they do NOT close the issue, which means
+    `closingIssuesReferences` cannot find them — this is its replacement, and
+    two signals keep it fail-closed. A stray branch that merely looks like a
+    slice is not adopted, and a slice PR whose body was mangled is not dropped
+    into the wrong child.
+    """
+    branch_re = re.compile(
+        rf"^{re.escape(prefix)}-{child}-s(?P<k>\d+)-"
+    )
+    body_re = re.compile(rf"\b(?:Part of|Closes)\s+#{child}\b", re.IGNORECASE)
+
+    found = []
+    for pr in prs:
+        match = branch_re.match(pr.get("headRefName") or "")
+        if not match:
+            continue
+        if not body_re.search(pr.get("body") or ""):
+            continue
+        found.append((int(match.group("k")), pr))
+    return found
+
+
+def select_child_pr(slice_prs):
+    """Which discovered slice PR fills the child's single `pr` slot.
+
+    An OPEN slice PR always wins; otherwise the highest slice number. Everything
+    downstream — `became_ready_at`, `merge_queue`, `halt_reason`, `in_flight` —
+    reads that one slot, so getting this precedence wrong double-dispatches a
+    child that is actually mid-review.
+    """
+    if not slice_prs:
+        return None
+    open_prs = [(k, pr) for k, pr in slice_prs if pr.get("state") == "OPEN"]
+    return max(open_prs or slice_prs, key=lambda pair: pair[0])[1]
+
+
 def _fetch_pr_map(repo):
     """Most-recently-updated PR that closes each child issue number."""
     owner, name = repo.split("/")
