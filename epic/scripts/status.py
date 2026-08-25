@@ -42,12 +42,29 @@ def drift(children, epic):
 
 
 def sweep_plan(children):
-    """Worktrees safe to remove: the child's PR is MERGED."""
-    return [
-        {"child": c["number"], "action": "remove-worktree", "branch": c["branch"]}
-        for c in sorted(children or [], key=lambda c: c["number"])
-        if (c.get("pr") or {}).get("state") == "MERGED" and c.get("branch")
-    ]
+    """Worktrees safe to remove: the child's PR is MERGED and, when the child
+    has a ledger, that ledger is COMPLETE.
+
+    A merged PR no longer means a child is finished under the slice model —
+    it can mean the child is merely between slices, with more slices still to
+    land in the SAME worktree. `SKILL.md` tells the operator this JSON is
+    exactly what `--sweep` would remove, so a between-slices child (or one
+    whose ledger failed to parse — fail-closed, never treated as safe) must
+    not appear here even though its representative PR is MERGED. A child
+    with NO ledger at all (pre-migration) keeps the original MERGED-only
+    rule.
+    """
+    out = []
+    for c in sorted(children or [], key=lambda c: c["number"]):
+        if (c.get("pr") or {}).get("state") != "MERGED" or not c.get("branch"):
+            continue
+        if c.get("ledger_error"):
+            continue
+        rows = c.get("slices")
+        if rows is not None and not slices_mod.is_complete(rows):
+            continue
+        out.append({"child": c["number"], "action": "remove-worktree", "branch": c["branch"]})
+    return out
 
 
 def watch_report(children, cursors, now_iso):

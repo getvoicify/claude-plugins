@@ -978,6 +978,39 @@ def test_sweep_plan_skips_merged_pr_without_branch():
     assert sweep_plan([no_branch]) == []
 
 
+def test_sweep_plan_keeps_between_slices_worktrees_and_removes_complete_ones():
+    """Final-review fix 2 (merge-blocking): under the slice model a MERGED
+    representative PR no longer means the child is finished — it can mean
+    the child is merely between slices, with more still to come in the SAME
+    worktree. The spec is explicit that such a worktree is kept until the
+    ledger completes, and `SKILL.md` already tells the operator the JSON
+    `--sweep-plan` output IS what `--sweep` would remove — so the plan itself
+    must honor that rule, not just the prose. Three children in one plan:
+    between-slices (incomplete ledger) must be excluded; ledger_error must be
+    excluded (fail-closed — never treated as safe to remove); a COMPLETE
+    ledger must still be included."""
+    between = child(3, 0, state="OPEN",
+                     pr={"number": 101, "state": "MERGED"}, branch="dark-mode-3",
+                     slices=[
+                         {"index": 1, "slug": "a", "summary": "first",
+                          "state": "merged", "pr": 101},
+                         {"index": 2, "slug": "b", "summary": "second",
+                          "state": "todo", "pr": None},
+                     ])
+    unparseable = child(5, 2, state="OPEN",
+                         pr={"number": 103, "state": "MERGED"}, branch="dark-mode-5",
+                         ledger_error="unparseable ledger row: '- [x] bad'")
+    done = child(4, 1, state="CLOSED",
+                 pr={"number": 102, "state": "MERGED"}, branch="dark-mode-4",
+                 slices=[
+                     {"index": 1, "slug": "c", "summary": "only",
+                      "state": "merged", "pr": 102},
+                 ])
+    assert sweep_plan([between, unparseable, done]) == [
+        {"child": 4, "action": "remove-worktree", "branch": "dark-mode-4"}
+    ]
+
+
 def test_epic_complete_empty_list_is_true():
     assert epic_complete([]) is True
 
