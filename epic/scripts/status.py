@@ -5,10 +5,13 @@ driver, not this script)."""
 import argparse
 import datetime
 import json
+import re
 import sys
 
 import gh
+import slices as slices_mod
 import watch_state
+from schedule import discover_slice_prs, select_child_pr, _populate_slices
 
 
 def epic_complete(children):
@@ -70,6 +73,50 @@ def watch_report(children, cursors, now_iso):
     return out
 
 
+_TITLE_SLICE_RE = re.compile(r"^\[(?P<k>\d+)/(?P<n>\d+)\]")
+
+
+def slice_drift(children):
+    """Ledger states that contradict reality, as drift records.
+
+    A closed or Done child with slices outstanding is the unrecoverable case
+    the fail-closed rule exists to prevent, so it is reported loudly rather
+    than inferred away.
+    """
+    drift = []
+    for child in children:
+        rows = child.get("slices")
+        if rows is None:
+            continue
+
+        complete = slices_mod.is_complete(rows)
+        if not complete and (child.get("state") == "CLOSED" or child.get("status") == "Done"):
+            drift.append({"child": child["number"], "kind": "done-with-incomplete-ledger"})
+            continue
+
+        pr = child.get("pr") or {}
+        match = _TITLE_SLICE_RE.match(pr.get("title") or "")
+        if match:
+            nxt = slices_mod.next_slice(rows)
+            expected = (nxt["index"] if nxt else len(rows), len(rows))
+            if (int(match.group("k")), int(match.group("n"))) != expected:
+                drift.append({"child": child["number"], "kind": "title-ledger-mismatch"})
+    return drift
+
+
+def _slice_report(child):
+    """Pure per-child slice summary for the report payload."""
+    rows = child.get("slices")
+    return {
+        "number": child["number"],
+        "slices": None if rows is None else {
+            "merged": sum(1 for r in rows if r["state"] == "merged"),
+            "total": len(rows),
+            "complete": slices_mod.is_complete(rows),
+        },
+    }
+
+
 def _now():
     """ISO-8601 UTC stamp. A monkeypatch point for the tests."""
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -120,7 +167,7 @@ _PR_MAP_QUERY = """
 query($owner:String!,$name:String!){
   repository(owner:$owner,name:$name){
     pullRequests(first:100, orderBy:{field:UPDATED_AT, direction:DESC}){
-      nodes{ number state headRefName closingIssuesReferences(first:100){nodes{number}} }
+      nodes{ number state headRefName body closingIssuesReferences(first:100){nodes{number}} }
     }
   }
 }
@@ -135,26 +182,42 @@ def _project_status(project_items):
     return None
 
 
-def _fetch_pr_map(repo):
+def _fetch_pr_map(repo, prefix, children):
+    """The PR that represents each child: its open slice PR if it has one,
+    otherwise its highest slice PR, otherwise the most-recently-updated PR
+    that closes it.
+
+    Slice PRs are checked FIRST because a non-final slice deliberately does not
+    close its issue, so the closing map cannot see it at all.
+    """
     owner, name = repo.split("/")
     data = gh.graphql(_PR_MAP_QUERY, owner=owner, name=name)
     prs = data["repository"]["pullRequests"]["nodes"]
+
     mapping = {}
+    for child in children:
+        chosen = select_child_pr(discover_slice_prs(prs, prefix, child))
+        if chosen is not None:
+            mapping[child] = chosen
+
     for pr in prs:
         for closes in (pr.get("closingIssuesReferences") or {}).get("nodes") or []:
             mapping.setdefault(closes["number"], pr)
     return mapping
 
 
-def _fetch_pr_maps(repos):
+def _fetch_pr_maps(by_repo_mapping, prefix):
     """PR maps keyed by repo — one `_fetch_pr_map` call per DISTINCT child
     repo, mirroring `schedule.py`. A child homed in a repo other than the
     epic's own would otherwise never show a PR here either, re-entering the
     wave forever from `status`'s point of view too."""
-    return {r: _fetch_pr_map(r) for r in sorted(set(repos))}
+    return {
+        repo: _fetch_pr_map(repo, prefix, sorted(children))
+        for repo, children in sorted(by_repo_mapping.items())
+    }
 
 
-def _fetch(repo, epic):
+def _fetch(repo, epic, prefix):
     owner, name = repo.split("/")
     data = gh.graphql(_ISSUE_QUERY, owner=owner, name=name, epic=epic)
     issue = data["repository"]["issue"]
@@ -173,7 +236,10 @@ def _fetch(repo, epic):
             "status": _project_status(node.get("projectItems")),
         })
 
-    pr_maps = _fetch_pr_maps(c["repo"] for c in children)
+    by_repo = {}
+    for c in children:
+        by_repo.setdefault(c["repo"], set()).add(c["number"])
+    pr_maps = _fetch_pr_maps(by_repo, prefix)
     for child in children:
         pr = (pr_maps.get(child["repo"]) or {}).get(child["number"])
         if pr:
@@ -190,12 +256,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Report epic status, drift, and sweep plan.")
     parser.add_argument("--epic", type=int, required=True)
     parser.add_argument("--repo", required=True)
+    parser.add_argument("--worktree-prefix", required=True)
     parser.add_argument("--sweep-plan", action="store_true",
                          help="include what --sweep would change (read-only; never mutates)")
     args = parser.parse_args(argv)
 
     try:
-        children, epic = _fetch(args.repo, args.epic)
+        children, epic = _fetch(args.repo, args.epic, args.worktree_prefix)
+        _populate_slices(children)
     except gh.GhError as err:
         message = err.stderr or str(err)
         print(json.dumps({"error": message}))
@@ -205,8 +273,10 @@ def main(argv=None):
     result = {
         "complete": epic_complete(children),
         "drift": drift(children, epic),
+        "slice_drift": slice_drift(children),
         "sweep_plan": sweep_plan(children) if args.sweep_plan else [],
         "watches": watch_report(children, _load_cursors(children), _now()),
+        "children": [_slice_report(c) for c in sorted(children, key=lambda c: c["number"])],
     }
     print(json.dumps(result))
     return 0
