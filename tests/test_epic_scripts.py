@@ -168,6 +168,9 @@ def child(number, position, **kw):
         "blocked_by": [],
         "parked": False,
         "pr": None,
+        "slices": None,
+        "repo": "o/n",
+        "ledger_error": None,
     }
     base.update(kw)
     return base
@@ -207,6 +210,67 @@ def test_runnable_respects_capacity():
     kids = [child(3, 0), child(4, 1), child(5, 2)]
     assert runnable(kids, 3, 2) == [3]
     assert runnable(kids, 3, 3) == []
+
+
+def test_runnable_includes_child_between_slices_ahead_of_todo_children():
+    """A child whose next non-merged row is `[ ]` is idle and dispatchable, and
+    must be picked before untouched work so no child is left half-landed."""
+    between = child(9, 5, status="In Progress", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+        {"index": 2, "slug": "b", "summary": "second", "state": "todo", "pr": None},
+    ])
+    fresh = child(3, 0)
+    assert runnable([fresh, between], 3, 0) == [9, 3]
+
+
+def test_runnable_excludes_child_whose_next_slice_is_in_flight_with_pr():
+    busy = child(9, 0, status="In Review", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "in_flight", "pr": 77},
+    ])
+    assert runnable([busy], 3, 0) == []
+
+
+def test_runnable_excludes_child_whose_next_slice_is_in_flight_without_pr():
+    """Mid-implementation is exactly the double-dispatch case: no PR exists yet,
+    so nothing else marks the child as being driven."""
+    busy = child(9, 0, status="In Progress", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "in_flight", "pr": None},
+    ])
+    assert runnable([busy], 3, 0) == []
+
+
+def test_runnable_excludes_child_with_a_complete_ledger():
+    done = child(9, 0, status="In Review", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+    ])
+    assert runnable([done], 3, 0) == []
+
+
+def test_runnable_excludes_a_child_whose_ledger_is_unparseable():
+    """Fail-closed must not depend on the driver reading ledger_errors: a
+    corrupt ledger must never be scheduled under the legacy single-PR rules."""
+    corrupt = child(10, 0, status="In Review", slices=None,
+                    ledger_error="rows must be ordered")
+    assert runnable([corrupt], 3, 0) == []
+
+
+def test_a_child_with_an_unparseable_ledger_does_not_hold_a_slot():
+    corrupt = child(10, 0, status="In Progress", slices=None,
+                    ledger_error="rows must be ordered")
+    assert schedule.child_holds_slot(corrupt) is False
+
+
+def test_runnable_keeps_legacy_rule_for_children_without_a_ledger():
+    kids = [child(3, 0), child(4, 1, status="In Progress")]
+    assert runnable(kids, 3, 0) == [3]
+
+
+def test_runnable_between_slices_child_still_respects_capacity():
+    between = child(9, 5, status="In Progress", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+        {"index": 2, "slug": "b", "summary": "second", "state": "todo", "pr": None},
+    ])
+    assert runnable([between, child(3, 0)], 3, 3) == []
 
 
 def pr(number, gates, cleared):
@@ -1362,8 +1426,14 @@ def test_schedule_main_prints_wave_queue_and_halt(monkeypatch):
     pr_map_resp = {"repository": {"pullRequests": {"nodes": []}}}
     graphql_calls = iter([children_resp, pr_map_resp])
     monkeypatch.setattr(gh_module, "graphql", lambda query, **kw: next(graphql_calls))
-    monkeypatch.setattr(gh_module, "run_json", lambda args, cwd=None: (_ for _ in ()).throw(
-        AssertionError(f"unexpected run_json: {args}")))
+
+    def fake_run_json(args, cwd=None):
+        if args[:2] == ["issue", "view"]:
+            # _populate_slices reads every child's ledger comment; this
+            # child has none, so it stays on the legacy no-ledger path.
+            return {"comments": []}
+        raise AssertionError(f"unexpected run_json: {args}")
+    monkeypatch.setattr(gh_module, "run_json", fake_run_json)
     captured = []
     monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
 
@@ -1501,6 +1571,10 @@ def test_schedule_main_excludes_pending_gate_pr_and_orders_by_readiness_not_open
                      "submittedAt": "2026-01-02T00:30:00Z"},
                 ],
             }
+        if args[:2] == ["issue", "view"]:
+            # _populate_slices reads every child's ledger comment; neither
+            # child has one, so both stay on the legacy no-ledger path.
+            return {"comments": []}
         if args[:1] == ["api"]:
             return []
         raise AssertionError(f"unexpected run_json: {args}")
@@ -2065,6 +2139,69 @@ def test_no_halt_while_a_child_is_in_flight_with_open_pr_still_passes():
     # after widening the condition to an OR.
     kids = [child(3, 0, pr={"number": 101, "state": "OPEN"})]
     assert halt_reason(kids, [], 3) is None
+
+
+# --- Task 9: capacity accounting and the halt escape read the ledger too ---
+
+def test_halt_escape_covers_a_child_between_slices():
+    """Between slices the child has no open PR and Status may read In Progress
+    only transiently; the ledger is what proves the epic still has live work."""
+    between = child(9, 0, status="Todo", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+        {"index": 2, "slug": "b", "summary": "second", "state": "todo", "pr": None},
+    ])
+    blocked = child(10, 1, blocked_by=[99])
+    assert halt_reason([between, blocked], []) is None
+
+
+def test_halt_escape_covers_a_child_mid_implementation():
+    busy = child(9, 0, status="Todo", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "in_flight", "pr": None},
+    ])
+    assert halt_reason([busy], []) is None
+
+
+def test_halt_still_fires_when_every_ledger_is_complete():
+    done = child(9, 0, state="CLOSED", status="Done", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+    ])
+    blocked = child(10, 1, blocked_by=[99])
+    assert halt_reason([done, blocked], []) == "transitive-block"
+
+
+def test_halt_fires_when_the_only_ledgered_child_is_parked():
+    """A parked child's ledger is frozen and stays incomplete, so without a
+    parked guard the escape would suppress the halt forever and the run would
+    poll instead of surfacing to a human."""
+    parked = child(8, 0, parked=True, status="Parked", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+        {"index": 2, "slug": "b", "summary": "second", "state": "todo", "pr": None},
+    ])
+    done = child(9, 1, state="CLOSED")
+    assert halt_reason([parked, done], []) == "no-runnable-work"
+
+
+def test_main_counts_a_child_with_an_in_flight_slice_as_in_flight(monkeypatch, capsys):
+    kids = [
+        child(9, 0, status="In Review", slices=[
+            {"index": 1, "slug": "a", "summary": "first", "state": "in_flight", "pr": 77},
+        ]),
+        child(3, 1),
+        child(4, 2),
+    ]
+    monkeypatch.setattr(schedule, "_fetch_children", lambda repo, epic: kids)
+    monkeypatch.setattr(schedule, "_fetch_pr_maps", lambda by_repo, prefix: {})
+    monkeypatch.setattr(schedule, "_populate_prs", lambda children, maps: None)
+    # kids already carry their ledger via the `slices` fixture key; leave it
+    # alone rather than having the real _populate_slices overwrite it with a
+    # (mocked-away) `gh` call.
+    monkeypatch.setattr(schedule, "_populate_slices", lambda children: None)
+    monkeypatch.setattr(schedule, "_fetch_parks", lambda children: [])
+
+    schedule.main(["--epic", "1", "--repo", "o/n", "--worktree-prefix", "dark-mode",
+                   "--max-parallel", "2"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["wave"] == [3]
 
 
 # --- watch_state.py: the watch cursor -------------------------------------
@@ -3543,6 +3680,59 @@ def test_pr_map_still_uses_closing_references_for_a_non_slice_pr(monkeypatch):
 def test_pr_map_query_selects_body():
     assert "body" in schedule._PR_MAP_QUERY
     assert "headRefName" in schedule._PR_MAP_QUERY
+
+
+def test_populate_slices_attaches_a_parsed_ledger(monkeypatch):
+    body = ledger("- [x] 1. `a` — first — #1 MERGED", "- [ ] 2. `b` — second")
+    monkeypatch.setattr(
+        schedule.gh, "run_json",
+        lambda args, cwd=None: {"comments": [{"id": "c1", "body": body, "createdAt": "x"}]},
+    )
+    kids = [child(12, 0)]
+    schedule._populate_slices(kids)
+    assert [r["slug"] for r in kids[0]["slices"]] == ["a", "b"]
+    assert kids[0]["ledger_error"] is None
+
+
+def test_populate_slices_leaves_none_when_no_ledger(monkeypatch):
+    monkeypatch.setattr(
+        schedule.gh, "run_json",
+        lambda args, cwd=None: {"comments": [{"id": "c1", "body": "pin", "createdAt": "x"}]},
+    )
+    kids = [child(12, 0)]
+    schedule._populate_slices(kids)
+    assert kids[0]["slices"] is None
+    assert kids[0]["ledger_error"] is None
+
+
+def test_populate_slices_records_an_unparseable_ledger_without_falling_back(monkeypatch):
+    """A corrupt ledger must not read as 'no ledger' — that would silently
+    return the child to the legacy single-PR rules."""
+    body = ledger("- [ ] 1. `a` — first", "- [>] 2. `b` — second")
+    monkeypatch.setattr(
+        schedule.gh, "run_json",
+        lambda args, cwd=None: {"comments": [{"id": "c1", "body": body, "createdAt": "x"}]},
+    )
+    kids = [child(12, 0)]
+    schedule._populate_slices(kids)
+    assert kids[0]["slices"] is None
+    assert kids[0]["ledger_error"] is not None
+
+
+def test_populate_slices_skips_closed_children(monkeypatch):
+    """run mode re-fetches every wake; a CLOSED child's ledger is never read by
+    any consumer, so fetching it is pure API cost."""
+    calls = []
+
+    def fake(args, cwd=None):
+        calls.append(args)
+        return {"comments": []}
+
+    monkeypatch.setattr(schedule.gh, "run_json", fake)
+    kids = [child(1, 0, state="CLOSED"), child(2, 1)]
+    schedule._populate_slices(kids)
+    assert len(calls) == 1
+    assert kids[0]["slices"] is None and kids[0]["ledger_error"] is None
 
 
 def test_schedule_main_requires_worktree_prefix():

@@ -9,6 +9,7 @@ import sys
 
 import gh
 import mergeability
+import slices as slices_mod
 
 _PRIORITY_RANK = {"P0": 0, "P1": 1, "P2": 2}
 
@@ -17,14 +18,60 @@ def _priority_rank(child):
     return _PRIORITY_RANK.get(child.get("priority"), 99)
 
 
+def _ledger(child):
+    """The child's parsed ledger, or None when it has none."""
+    return child.get("slices")
+
+
+def child_dispatchable(child):
+    """May the scheduler put this child in a wave?
+
+    Named apart from `slices.is_dispatchable`, which takes ledger rows: this
+    one takes a child and also covers the no-ledger path.
+
+    Without a ledger this is the original rule. With one, the ledger decides:
+    Project Status can no longer carry drive liveness, because a child returns
+    to In Progress between slices.
+    """
+    if child.get("ledger_error"):
+        return False
+    rows = _ledger(child)
+    if rows is None:
+        return child.get("pr") is None and child.get("status") != "In Progress"
+    if slices_mod.is_complete(rows):
+        return False
+    return slices_mod.is_dispatchable(rows)
+
+
+def child_holds_slot(child):
+    """Does this child occupy a max_parallel slot without being dispatchable?
+
+    Named apart from `slices.holds_slot`, which takes ledger rows."""
+    if child.get("ledger_error"):
+        return False
+    rows = _ledger(child)
+    if rows is None:
+        return child.get("pr") is None and child.get("status") == "In Progress"
+    return slices_mod.holds_slot(rows)
+
+
+def _incomplete_ledger(child):
+    rows = _ledger(child)
+    return rows is not None and not slices_mod.is_complete(rows)
+
+
 def runnable(children, max_parallel, in_flight):
     """Children eligible to START driving now, in drive order.
 
-    Excludes a child already being driven (Status "In Progress", no PR yet)
-    from its own eligible set — the caller counts exactly that set as
-    `in_flight`. Keeping the two sets disjoint is what stops an in-flight
-    child from both consuming a capacity slot AND re-appearing in the wave,
-    which would starve an eligible sibling despite free capacity.
+    Excludes a child a drive already owns — no ledger: Status "In Progress"
+    with no PR; with a ledger: its next non-merged row is in flight. The caller
+    counts exactly that set as `in_flight`. Keeping the two sets disjoint is
+    what stops an owned child from both consuming a capacity slot AND
+    re-appearing in the wave, which would starve an eligible sibling despite
+    free capacity.
+
+    A child between slices sorts FIRST, ahead of untouched work, so no child is
+    left half-landed on main.
     """
     closed = {c["number"] for c in children if c["state"] == "CLOSED"}
     eligible = [
@@ -32,11 +79,17 @@ def runnable(children, max_parallel, in_flight):
         for c in children
         if c["state"] == "OPEN"
         and not c["parked"]
-        and c.get("pr") is None
-        and c.get("status") != "In Progress"
         and all(b in closed for b in c["blocked_by"])
+        and child_dispatchable(c)
     ]
-    eligible.sort(key=lambda c: (c["position"], _priority_rank(c), c["number"]))
+    eligible.sort(
+        key=lambda c: (
+            0 if _incomplete_ledger(c) else 1,
+            c["position"],
+            _priority_rank(c),
+            c["number"],
+        )
+    )
     capacity = max(0, max_parallel - in_flight)
     return [c["number"] for c in eligible[:capacity]]
 
@@ -102,6 +155,7 @@ def halt_reason(children, parks, threshold=3):
         and (
             (c.get("pr") or {}).get("state") == "OPEN"
             or c.get("status") == "In Progress"
+            or (not c["parked"] and _incomplete_ledger(c))
         )
         for c in children
     ):
@@ -369,6 +423,37 @@ def _populate_prs(children, pr_maps):
         }
 
 
+def _populate_slices(children):
+    """Attach each child's parsed ledger as `child["slices"]`.
+
+    None means the child has no ledger (pre-upgrade, or not yet posted) and the
+    legacy rules apply. An unparseable ledger is NOT None — it sets
+    `ledger_error` so the caller can park rather than silently fall back to the
+    legacy path, which would treat a corrupt ledger as no ledger at all.
+    """
+    for child in children:
+        child["slices"] = None
+        child["ledger_error"] = None
+        if child["state"] != "OPEN":
+            continue
+        try:
+            data = gh.run_json(
+                ["issue", "view", str(child["number"]), "--repo", child["repo"],
+                 "--json", "comments"]
+            )
+        except gh.GhError as err:
+            child["ledger_error"] = err.stderr or str(err)
+            continue
+
+        comment = slices_mod.find_ledger_comment(data.get("comments") or [])
+        if comment is None:
+            continue
+        try:
+            child["slices"] = slices_mod.parse(comment["body"])
+        except slices_mod.LedgerError as err:
+            child["ledger_error"] = str(err)
+
+
 def _fetch_parks(children):
     """Machine-readable `epic-park:` trailers on every parked child's issue,
     read from the CHILD's own repo (cross-repo children may be parked in a
@@ -415,6 +500,7 @@ def main(argv=None):
             by_repo.setdefault(c["repo"], set()).add(c["number"])
         pr_maps = _fetch_pr_maps(by_repo, args.worktree_prefix)
         _populate_prs(children, pr_maps)
+        _populate_slices(children)
         parks = _fetch_parks(children)
     except gh.GhError as err:
         message = err.stderr or str(err)
@@ -424,13 +510,19 @@ def main(argv=None):
 
     in_flight = sum(
         1 for c in children
-        if c["state"] == "OPEN" and not c["parked"] and c["pr"] is None
-        and c.get("status") == "In Progress"
+        if c["state"] == "OPEN" and not c["parked"] and child_holds_slot(c)
     )
     wave = runnable(children, args.max_parallel, in_flight)
     queue = merge_queue(children)
     halt = halt_reason(children, parks)
-    print(json.dumps({"wave": wave, "merge_queue": queue, "halt": halt}))
+    ledger_errors = [
+        {"child": c["number"], "error": c["ledger_error"]}
+        for c in children if c.get("ledger_error")
+    ]
+    print(json.dumps({
+        "wave": wave, "merge_queue": queue, "halt": halt,
+        "ledger_errors": ledger_errors,
+    }))
     return 1 if halt else 0
 
 
