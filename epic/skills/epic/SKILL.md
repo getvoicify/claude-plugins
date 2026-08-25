@@ -252,6 +252,14 @@ as a recovery failure rather than as success: closing a child whose slices 3
 through 5 were never written is unrecoverable. A MISSING ledger is a different
 thing from an unparseable one — see Migration.
 
+**Verify after every edit (HARD).** Every ledger edit described in this document —
+the initial post, the caller's `[>]` mark, the MERGED rewrite at merge-phase step
+7a, a budget-breach split, an amendment — is a free-hand comment edit, not a CLI
+write mode, so the edit itself is exactly what can produce the unparseable ledger
+the rule above fails closed on. After ANY ledger edit, re-run `python
+epic/scripts/slices.py --repo <owner/name> --child <n>`; exit **2** means the edit
+produced an unparseable ledger — revert it and redo it, never leave it posted.
+
 ### Migration — children that predate the ledger
 
 A child already mid-drive when slices shipped has no ledger, and a missing ledger
@@ -266,10 +274,14 @@ must not deadlock before the resume that synthesizes it. Three rules close it:
   close / Status = Done / sweep path.
 
 Synthesis rule: if the child's pin already carries a `## PR slices` section, rebuild
-the ledger from THAT section rather than synthesizing a single slice. Otherwise
-synthesize a one-slice ledger — `[>] 1.` naming the existing branch, and its PR if
-one is open. That child then continues exactly as before. A ledger that EXISTS but
-does not parse is never synthesized over: it parks.
+the ledger from THAT section — posted with the resumed slice's row already `[>]`,
+never all-`[ ]`, for the same reason the ledger above is born with slice 1 marked:
+an all-`[ ]` ledger reads idle the instant it posts, and `schedule.py` stops
+consulting Status once a ledger exists, so the resuming drive that already owns
+this child would see it re-enter the very next wave. Otherwise synthesize a
+one-slice ledger — `[>] 1.` naming the existing branch, and its PR if one is open.
+That child then continues exactly as before. A ledger that EXISTS but does not
+parse is never synthesized over: it parks.
 
 ## Epic-completion lifecycle (all modes)
 
@@ -567,7 +579,8 @@ config leaves it blank).
 6. **Merge phase** for slice `k`'s PR, through the same width-1 FIFO merge queue,
    with the step-4 amendment below.
 7. **On MERGED, in THIS order:**
-   a. rewrite slice `k`'s ledger row to `[x] k. … — #<pr> MERGED`;
+   a. rewrite slice `k`'s ledger row to `[x] k. … — #<pr> MERGED`, then verify per
+      "Verify after every edit" above;
    b. if slices remain, cut and check out slice `k+1`'s branch from freshly fetched
       `origin/main` **in the SAME worktree** — still `[ ]` in the ledger, because the
       mark belongs to whoever starts the next drive;
@@ -617,7 +630,8 @@ deferred. That work is PRESERVED, not discarded:
 3. Split the in-flight slice in the ledger: slice `k` keeps the in-scope part, its
    remainder is inserted as a NEW slice `k+1`, later slices renumber. Inserting
    AFTER the in-flight row is what keeps the well-formedness invariant intact. Post
-   the amendment comment naming what moved and why.
+   the amendment comment naming what moved and why, then verify per "Verify after
+   every edit" above.
 4. Re-drive slice `k` from drive-loop step 2, handing the implementer the scratch
    ref to cherry-pick the in-scope part from.
 
@@ -831,7 +845,8 @@ An orchestrator loop. Each cycle:
    serial path, before driving it inline), do BOTH, HARD and in this order: set that
    child's Project Status = **In Progress**, and — when the child already HAS a
    ledger — write the `[>]` mark on the slice
-   about to be driven. Neither is optional. A child with no ledger yet has no row
+   about to be driven, then verify per "Verify after every edit" above. Neither is
+   optional. A child with no ledger yet has no row
    to mark, and needs none: Status alone excludes it until setup posts the ledger
    born marked. `halt_reason()`'s live-work escape keys
    off the Status value; once a ledger exists `schedule.py`'s slot count and its
