@@ -3285,3 +3285,64 @@ def test_single_slice_ledger_is_valid_and_completes():
     assert slices.is_dispatchable(rows) is True
     merged = slices.parse(ledger("- [x] 1. `only` — the whole child — #9 MERGED"))
     assert slices.is_complete(merged) is True
+
+
+NUMSTAT = "\n".join([
+    "10\t2\tsrc/auth/model.py",
+    "40\t0\ttests/test_auth.py",
+    "3\t1\tsrc/auth/routes.py",
+    "900\t900\tpoetry.lock",
+])
+
+
+def test_budget_counts_only_non_test_non_excluded_lines():
+    out = slices.budget(NUMSTAT)
+    assert out["non_test_lines"] == 16
+    assert out["test_lines"] == 40
+    assert out["excluded_lines"] == 1800
+
+
+def test_budget_reports_non_test_files_sorted():
+    out = slices.budget(NUMSTAT)
+    assert out["non_test_files"] == ["src/auth/model.py", "src/auth/routes.py"]
+
+
+def test_budget_flags_over_budget_against_the_ceiling():
+    assert slices.budget(NUMSTAT, max_non_test_lines=15)["over_budget"] is True
+    assert slices.budget(NUMSTAT, max_non_test_lines=16)["over_budget"] is False
+
+
+def test_budget_default_ceiling_is_four_hundred():
+    assert slices.budget("")["max_non_test_lines"] == 400
+
+
+def test_budget_honours_custom_test_globs():
+    text = "50\t0\tsrc/thing.spec.ts\n5\t0\tsrc/thing.ts"
+    out = slices.budget(text, test_globs=["**/*.spec.ts"])
+    assert out["test_lines"] == 50
+    assert out["non_test_lines"] == 5
+
+
+def test_budget_honours_custom_exclude_globs():
+    text = "70\t0\tsrc/api/generated.ts\n5\t0\tsrc/api/client.ts"
+    out = slices.budget(text, exclude_globs=["**/generated.ts"])
+    assert out["excluded_lines"] == 70
+    assert out["non_test_lines"] == 5
+
+
+def test_budget_exclude_wins_over_test_glob():
+    text = "9\t0\ttests/__snapshots__/big.snap"
+    out = slices.budget(text)
+    assert out["excluded_lines"] == 9
+    assert out["test_lines"] == 0
+
+
+def test_budget_treats_binary_files_as_zero_lines():
+    out = slices.budget("-\t-\tassets/logo.png")
+    assert out["non_test_lines"] == 0
+    assert out["non_test_files"] == ["assets/logo.png"]
+
+
+def test_budget_ignores_blank_and_malformed_lines():
+    out = slices.budget("\n5\t0\tsrc/a.py\ngarbage\n")
+    assert out["non_test_lines"] == 5
