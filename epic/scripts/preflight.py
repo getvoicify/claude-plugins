@@ -11,7 +11,8 @@ import gh
 from config import ConfigError, validate_prefix
 
 
-def check(prefix, child, worktrees, max_concurrent, inside_worktree, invalid_start=False):
+def check(prefix, child, worktrees, max_concurrent, inside_worktree, invalid_start=False,
+          slice_number=1, current_branch=None):
     """Return sorted violation codes; empty means preflight passes."""
     violations = []
     try:
@@ -20,7 +21,9 @@ def check(prefix, child, worktrees, max_concurrent, inside_worktree, invalid_sta
         return ["prefix-invalid"]
 
     owned = [w for w in worktrees if re.fullmatch(re.escape(prefix) + r"-\d+", w)]
-    if f"{prefix}-{child}" in owned:
+    if f"{prefix}-{child}" in owned and not _expected_slice_reuse(
+        prefix, child, slice_number, current_branch
+    ):
         violations.append("worktree-exists")
     if len(owned) >= max_concurrent:
         violations.append("concurrency-cap")
@@ -29,6 +32,24 @@ def check(prefix, child, worktrees, max_concurrent, inside_worktree, invalid_sta
     if invalid_start:
         violations.append("invalid-start")
     return sorted(violations)
+
+
+def _expected_slice_reuse(prefix, child, slice_number, current_branch):
+    """Is an existing worktree for this child the legitimate slice-reuse path?
+
+    Only for slice 2 onward, and only when the worktree sits on this child's
+    own slice k-1 or slice k branch — the two states the drive loop can
+    legitimately leave behind. `worktree-exists` is the only mechanical
+    tripwire for a genuine concurrent double-drive, which SKILL.md declares
+    HARD, so the suppression stays as narrow as the reuse it enables. An
+    unknown branch is never assumed safe.
+    """
+    if slice_number < 2 or not current_branch:
+        return False
+    return any(
+        current_branch.startswith(f"{prefix}-{child}-s{k}-")
+        for k in (slice_number - 1, slice_number)
+    )
 
 
 def _parse_worktree_list(porcelain_text):
@@ -51,10 +72,11 @@ def _parse_worktree_list(porcelain_text):
     return entries
 
 
-def _fetch(prefix):
+def _fetch(prefix, child):
     """Git facts a preflight check needs: sibling worktree names, whether cwd
-    is itself inside a linked worktree, and whether cwd's branch state is an
-    invalid start (detached HEAD or the repo's default branch)."""
+    is itself inside a linked worktree, whether cwd's branch state is an
+    invalid start (detached HEAD or the repo's default branch), and the
+    branch currently checked out in this child's own worktree (or None)."""
     porcelain = gh.run_git(["worktree", "list", "--porcelain"])
     entries = _parse_worktree_list(porcelain)
     names = [os.path.basename(e["path"].rstrip("/")) for e in entries]
@@ -86,7 +108,13 @@ def _fetch(prefix):
     default_branch = (info.get("defaultBranchRef") or {}).get("name")
     invalid_start = bool(detached or (current_branch and current_branch == default_branch))
 
-    return names, inside_worktree, invalid_start
+    child_branch = None
+    for e in entries:
+        if os.path.basename(e["path"].rstrip("/")) == f"{prefix}-{child}":
+            child_branch = e.get("branch")
+            break
+
+    return names, inside_worktree, invalid_start, child_branch
 
 
 def main(argv=None):
@@ -94,10 +122,11 @@ def main(argv=None):
     parser.add_argument("--prefix", required=True)
     parser.add_argument("--child", type=int, required=True)
     parser.add_argument("--max-concurrent", type=int, required=True)
+    parser.add_argument("--slice", type=int, default=1, dest="slice_number")
     args = parser.parse_args(argv)
 
     try:
-        names, inside_worktree, invalid_start = _fetch(args.prefix)
+        names, inside_worktree, invalid_start, child_branch = _fetch(args.prefix, args.child)
     except gh.GhError as err:
         message = err.stderr or str(err)
         print(json.dumps({"error": message}))
@@ -105,7 +134,8 @@ def main(argv=None):
         return 2
 
     violations = check(
-        args.prefix, args.child, names, args.max_concurrent, inside_worktree, invalid_start
+        args.prefix, args.child, names, args.max_concurrent, inside_worktree, invalid_start,
+        args.slice_number, child_branch,
     )
     print(json.dumps({"violations": violations}))
     return 1 if violations else 0

@@ -1045,6 +1045,59 @@ def test_preflight_main_exits_two_on_gherror(monkeypatch):
     assert "error" in json.loads(captured[0])
 
 
+# --- preflight.py: worktree-exists suppression narrowed to slice reuse -----
+#
+# Task 10: the driver deliberately keeps one worktree per child and swaps
+# branches between slices, so from slice 2 onward `worktree-exists` would
+# otherwise fire on every drive. The suppression must be exactly as narrow as
+# the reuse it enables: it only applies from slice 2 onward, and only when
+# the worktree sits on this child's own slice k-1 or slice k branch.
+# `worktree-exists` remains the only mechanical tripwire for a genuine
+# concurrent double-drive (HARD per SKILL.md), so any other branch — or an
+# unknown one — must still violate.
+
+def test_preflight_still_flags_worktree_exists_on_slice_one():
+    trees = ["dark-mode-12"]
+    assert "worktree-exists" in check("dark-mode", 12, trees, 3, False, slice_number=1)
+
+
+def test_preflight_allows_reuse_on_slice_two_when_on_the_previous_slice_branch():
+    trees = ["dark-mode-12"]
+    violations = check("dark-mode", 12, trees, 3, False,
+                       slice_number=2, current_branch="dark-mode-12-s1-model")
+    assert violations == []
+
+
+def test_preflight_allows_reuse_on_slice_two_when_already_on_its_own_branch():
+    trees = ["dark-mode-12"]
+    violations = check("dark-mode", 12, trees, 3, False,
+                       slice_number=2, current_branch="dark-mode-12-s2-routes")
+    assert violations == []
+
+
+def test_preflight_still_flags_double_drive_on_an_unrelated_branch():
+    """The suppression must not blind the only mechanical tripwire for a
+    genuine concurrent double-drive."""
+    trees = ["dark-mode-12"]
+    violations = check("dark-mode", 12, trees, 3, False,
+                       slice_number=2, current_branch="dark-mode-12-s5-other")
+    assert "worktree-exists" in violations
+
+
+def test_preflight_flags_double_drive_when_branch_is_unknown():
+    trees = ["dark-mode-12"]
+    violations = check("dark-mode", 12, trees, 3, False,
+                       slice_number=2, current_branch=None)
+    assert "worktree-exists" in violations
+
+
+def test_preflight_concurrency_cap_still_fires_on_a_later_slice():
+    trees = ["dark-mode-12", "dark-mode-13", "dark-mode-14"]
+    violations = check("dark-mode", 12, trees, 3, False,
+                       slice_number=3, current_branch="dark-mode-12-s2-routes")
+    assert "concurrency-cap" in violations
+
+
 # --- config.py: CLI ------------------------------------------------------
 
 BODY_NO_PROJECT = """Some prose.
@@ -2005,7 +2058,7 @@ def test_preflight_fetch_matches_longest_worktree_path_prefix(monkeypatch):
     )
     monkeypatch.setattr("preflight.os.getcwd", lambda: linked_path)
 
-    names, inside_worktree, invalid_start = _fetch("dark-mode")
+    names, inside_worktree, invalid_start, child_branch = _fetch("dark-mode", 1)
     # cwd is inside the LINKED worktree (deeper, longer-path match), not the
     # main checkout whose path merely happens to be a string prefix of it.
     assert inside_worktree is True
