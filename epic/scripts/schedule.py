@@ -423,18 +423,26 @@ def _populate_prs(children, pr_maps):
         }
 
 
-def _populate_slices(children):
+def _populate_slices(children, include_closed=False):
     """Attach each child's parsed ledger as `child["slices"]`.
 
     None means the child has no ledger (pre-upgrade, or not yet posted) and the
     legacy rules apply. An unparseable ledger is NOT None — it sets
     `ledger_error` so the caller can park rather than silently fall back to the
     legacy path, which would treat a corrupt ledger as no ledger at all.
+
+    By default a CLOSED child's ledger is never fetched — every consumer of
+    `child["slices"]` in `schedule.py` only cares about OPEN children, so
+    fetching a closed one would be pure API cost on every wake. `status.py`
+    is the one caller that DOES need a CLOSED child's ledger (to detect a
+    child closed with slices outstanding), so it passes `include_closed=True`
+    — an infrequent reporting command, where the extra fetches are
+    acceptable.
     """
     for child in children:
         child["slices"] = None
         child["ledger_error"] = None
-        if child["state"] != "OPEN":
+        if not include_closed and child["state"] != "OPEN":
             continue
         try:
             data = gh.run_json(

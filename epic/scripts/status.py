@@ -85,6 +85,10 @@ def slice_drift(children):
     """
     drift = []
     for child in children:
+        if child.get("ledger_error"):
+            drift.append({"child": child["number"], "kind": "unparseable-ledger"})
+            continue
+
         rows = child.get("slices")
         if rows is None:
             continue
@@ -243,7 +247,11 @@ def _fetch(repo, epic, prefix):
     for child in children:
         pr = (pr_maps.get(child["repo"]) or {}).get(child["number"])
         if pr:
-            child["pr"] = {"state": pr["state"], "number": pr["number"]}
+            child["pr"] = {
+                "state": pr["state"],
+                "number": pr["number"],
+                "title": pr.get("title"),
+            }
             child["branch"] = pr.get("headRefName")
         else:
             child["pr"] = None
@@ -263,7 +271,10 @@ def main(argv=None):
 
     try:
         children, epic = _fetch(args.repo, args.epic, args.worktree_prefix)
-        _populate_slices(children)
+        # A CLOSED child's ledger matters here — status is what catches a
+        # child closed with slices outstanding — so unlike schedule.py this
+        # explicitly opts into fetching it too.
+        _populate_slices(children, include_closed=True)
     except gh.GhError as err:
         message = err.stderr or str(err)
         print(json.dumps({"error": message}))
