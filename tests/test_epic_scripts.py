@@ -168,6 +168,7 @@ def child(number, position, **kw):
         "blocked_by": [],
         "parked": False,
         "pr": None,
+        "slices": None,
     }
     base.update(kw)
     return base
@@ -207,6 +208,53 @@ def test_runnable_respects_capacity():
     kids = [child(3, 0), child(4, 1), child(5, 2)]
     assert runnable(kids, 3, 2) == [3]
     assert runnable(kids, 3, 3) == []
+
+
+def test_runnable_includes_child_between_slices_ahead_of_todo_children():
+    """A child whose next non-merged row is `[ ]` is idle and dispatchable, and
+    must be picked before untouched work so no child is left half-landed."""
+    between = child(9, 5, status="In Progress", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+        {"index": 2, "slug": "b", "summary": "second", "state": "todo", "pr": None},
+    ])
+    fresh = child(3, 0)
+    assert runnable([fresh, between], 3, 0) == [9, 3]
+
+
+def test_runnable_excludes_child_whose_next_slice_is_in_flight_with_pr():
+    busy = child(9, 0, status="In Review", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "in_flight", "pr": 77},
+    ])
+    assert runnable([busy], 3, 0) == []
+
+
+def test_runnable_excludes_child_whose_next_slice_is_in_flight_without_pr():
+    """Mid-implementation is exactly the double-dispatch case: no PR exists yet,
+    so nothing else marks the child as being driven."""
+    busy = child(9, 0, status="In Progress", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "in_flight", "pr": None},
+    ])
+    assert runnable([busy], 3, 0) == []
+
+
+def test_runnable_excludes_child_with_a_complete_ledger():
+    done = child(9, 0, status="In Review", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+    ])
+    assert runnable([done], 3, 0) == []
+
+
+def test_runnable_keeps_legacy_rule_for_children_without_a_ledger():
+    kids = [child(3, 0), child(4, 1, status="In Progress")]
+    assert runnable(kids, 3, 0) == [3]
+
+
+def test_runnable_between_slices_child_still_respects_capacity():
+    between = child(9, 5, status="In Progress", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+        {"index": 2, "slug": "b", "summary": "second", "state": "todo", "pr": None},
+    ])
+    assert runnable([between, child(3, 0)], 3, 3) == []
 
 
 def pr(number, gates, cleared):
