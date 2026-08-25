@@ -4,6 +4,7 @@ import subprocess
 import pytest
 
 import gh
+import schedule
 import slices
 from config import (
     ConfigError,
@@ -1366,7 +1367,7 @@ def test_schedule_main_prints_wave_queue_and_halt(monkeypatch):
     captured = []
     monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
 
-    rc = main(["--epic", "42", "--repo", "acme/planning"])
+    rc = main(["--epic", "42", "--repo", "acme/planning", "--worktree-prefix", "dark-mode"])
     assert rc == 0
     result = json.loads(captured[0])
     assert result["wave"] == [3]
@@ -1422,7 +1423,7 @@ def test_schedule_main_populates_opened_at_from_pr_view(monkeypatch):
     captured = []
     monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
 
-    rc = main(["--epic", "42", "--repo", "acme/planning"])
+    rc = main(["--epic", "42", "--repo", "acme/planning", "--worktree-prefix", "dark-mode"])
     assert rc == 0
     result = json.loads(captured[0])
     # A clean-but-never-cleared child (no stamps in gate_cleared_at) reaches
@@ -1507,7 +1508,7 @@ def test_schedule_main_excludes_pending_gate_pr_and_orders_by_readiness_not_open
     captured = []
     monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
 
-    rc = main(["--epic", "42", "--repo", "acme/planning"])
+    rc = main(["--epic", "42", "--repo", "acme/planning", "--worktree-prefix", "dark-mode"])
     assert rc == 0
     result = json.loads(captured[0])
     assert result["merge_queue"] == [9]
@@ -1638,7 +1639,7 @@ def test_schedule_main_reports_halt_from_parks(monkeypatch):
     captured = []
     monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
 
-    rc = main(["--epic", "42", "--repo", "acme/planning"])
+    rc = main(["--epic", "42", "--repo", "acme/planning", "--worktree-prefix", "dark-mode"])
     assert rc == 1
     result = json.loads(captured[0])
     assert result["halt"] is not None
@@ -1694,7 +1695,7 @@ def test_schedule_main_finds_pr_and_park_for_child_homed_in_a_different_repo(mon
     captured = []
     monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
 
-    rc = main(["--epic", "42", "--repo", "acme/planning"])
+    rc = main(["--epic", "42", "--repo", "acme/planning", "--worktree-prefix", "dark-mode"])
     result = json.loads(captured[0])
     # Only ONE park (below the systemic-signature threshold of 3), so the
     # halt comes from the ordinary "no eligible unparked child" path, not
@@ -1716,7 +1717,7 @@ def test_schedule_main_exits_two_on_gherror(monkeypatch):
     captured = []
     monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
 
-    rc = main(["--epic", "42", "--repo", "acme/planning"])
+    rc = main(["--epic", "42", "--repo", "acme/planning", "--worktree-prefix", "dark-mode"])
     assert rc == 2
     assert "error" in json.loads(captured[0])
 
@@ -2018,7 +2019,7 @@ def test_schedule_main_surfaces_gherror_from_pr_view_instead_of_swallowing(monke
     captured = []
     monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
 
-    rc = main(["--epic", "42", "--repo", "acme/planning"])
+    rc = main(["--epic", "42", "--repo", "acme/planning", "--worktree-prefix", "dark-mode"])
     assert rc == 2
     assert "error" in json.loads(captured[0])
 
@@ -3510,3 +3511,40 @@ def test_select_child_pr_falls_back_to_highest_slice_number():
 
 def test_select_child_pr_returns_none_when_nothing_discovered():
     assert select_child_pr([]) is None
+
+
+def test_pr_map_prefers_a_discovered_open_slice_pr_over_the_closing_pr(monkeypatch):
+    nodes = [
+        {"number": 90, "state": "MERGED", "headRefName": "dark-mode-12-s1-model",
+         "body": "Part of #12", "closingIssuesReferences": {"nodes": []}},
+        {"number": 91, "state": "OPEN", "headRefName": "dark-mode-12-s2-routes",
+         "body": "Part of #12", "closingIssuesReferences": {"nodes": []}},
+    ]
+    monkeypatch.setattr(
+        schedule.gh, "graphql",
+        lambda q, **kw: {"repository": {"pullRequests": {"nodes": nodes}}},
+    )
+    mapping = schedule._fetch_pr_map("o/n", "dark-mode", [12])
+    assert mapping[12]["number"] == 91
+
+
+def test_pr_map_still_uses_closing_references_for_a_non_slice_pr(monkeypatch):
+    nodes = [
+        {"number": 55, "state": "OPEN", "headRefName": "legacy-branch", "body": "Closes #12",
+         "closingIssuesReferences": {"nodes": [{"number": 12}]}},
+    ]
+    monkeypatch.setattr(
+        schedule.gh, "graphql",
+        lambda q, **kw: {"repository": {"pullRequests": {"nodes": nodes}}},
+    )
+    assert schedule._fetch_pr_map("o/n", "dark-mode", [12])[12]["number"] == 55
+
+
+def test_pr_map_query_selects_body():
+    assert "body" in schedule._PR_MAP_QUERY
+    assert "headRefName" in schedule._PR_MAP_QUERY
+
+
+def test_schedule_main_requires_worktree_prefix():
+    with pytest.raises(SystemExit):
+        schedule.main(["--epic", "1", "--repo", "o/n"])

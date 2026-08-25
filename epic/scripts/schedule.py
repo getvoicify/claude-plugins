@@ -139,7 +139,7 @@ _PR_MAP_QUERY = """
 query($owner:String!,$name:String!){
   repository(owner:$owner,name:$name){
     pullRequests(first:100, orderBy:{field:UPDATED_AT, direction:DESC}){
-      nodes{ number state headRefName closingIssuesReferences(first:100){nodes{number}} }
+      nodes{ number state headRefName body closingIssuesReferences(first:100){nodes{number}} }
     }
   }
 }
@@ -229,24 +229,39 @@ def select_child_pr(slice_prs):
     return max(open_prs or slice_prs, key=lambda pair: pair[0])[1]
 
 
-def _fetch_pr_map(repo):
-    """Most-recently-updated PR that closes each child issue number."""
+def _fetch_pr_map(repo, prefix, children):
+    """The PR that represents each child: its open slice PR if it has one,
+    otherwise its highest slice PR, otherwise the most-recently-updated PR
+    that closes it.
+
+    Slice PRs are checked FIRST because a non-final slice deliberately does not
+    close its issue, so the closing map cannot see it at all.
+    """
     owner, name = repo.split("/")
     data = gh.graphql(_PR_MAP_QUERY, owner=owner, name=name)
     prs = data["repository"]["pullRequests"]["nodes"]
+
     mapping = {}
+    for child in children:
+        chosen = select_child_pr(discover_slice_prs(prs, prefix, child))
+        if chosen is not None:
+            mapping[child] = chosen
+
     for pr in prs:
         for closes in (pr.get("closingIssuesReferences") or {}).get("nodes") or []:
             mapping.setdefault(closes["number"], pr)
     return mapping
 
 
-def _fetch_pr_maps(repos):
+def _fetch_pr_maps(repos_and_children, prefix):
     """PR maps keyed by repo — one `_fetch_pr_map` call per DISTINCT child
     repo, so a cross-repo epic's children each see PRs opened in their own
     repo instead of only the epic's home repo (a child homed elsewhere would
     otherwise never show a PR and re-enter the wave forever)."""
-    return {r: _fetch_pr_map(r) for r in sorted(set(repos))}
+    return {
+        repo: _fetch_pr_map(repo, prefix, sorted(children))
+        for repo, children in sorted(repos_and_children.items())
+    }
 
 
 _REQUIRED_CHECK_FAIL_PREFIXES = ("check-failing:", "check-missing:", "blocked-unexplained:")
@@ -390,11 +405,15 @@ def main(argv=None):
     parser.add_argument("--epic", type=int, required=True)
     parser.add_argument("--repo", required=True)
     parser.add_argument("--max-parallel", type=int, default=3)
+    parser.add_argument("--worktree-prefix", required=True)
     args = parser.parse_args(argv)
 
     try:
         children = _fetch_children(args.repo, args.epic)
-        pr_maps = _fetch_pr_maps(c["repo"] for c in children)
+        by_repo = {}
+        for c in children:
+            by_repo.setdefault(c["repo"], set()).add(c["number"])
+        pr_maps = _fetch_pr_maps(by_repo, args.worktree_prefix)
         _populate_prs(children, pr_maps)
         parks = _fetch_parks(children)
     except gh.GhError as err:
