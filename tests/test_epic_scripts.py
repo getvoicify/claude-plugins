@@ -170,6 +170,7 @@ def child(number, position, **kw):
         "pr": None,
         "slices": None,
         "repo": "o/n",
+        "ledger_error": None,
     }
     base.update(kw)
     return base
@@ -243,6 +244,20 @@ def test_runnable_excludes_child_with_a_complete_ledger():
         {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
     ])
     assert runnable([done], 3, 0) == []
+
+
+def test_runnable_excludes_a_child_whose_ledger_is_unparseable():
+    """Fail-closed must not depend on the driver reading ledger_errors: a
+    corrupt ledger must never be scheduled under the legacy single-PR rules."""
+    corrupt = child(10, 0, status="In Review", slices=None,
+                    ledger_error="rows must be ordered")
+    assert runnable([corrupt], 3, 0) == []
+
+
+def test_a_child_with_an_unparseable_ledger_does_not_hold_a_slot():
+    corrupt = child(10, 0, status="In Progress", slices=None,
+                    ledger_error="rows must be ordered")
+    assert schedule.child_holds_slot(corrupt) is False
 
 
 def test_runnable_keeps_legacy_rule_for_children_without_a_ledger():
@@ -2154,6 +2169,18 @@ def test_halt_still_fires_when_every_ledger_is_complete():
     assert halt_reason([done, blocked], []) == "transitive-block"
 
 
+def test_halt_fires_when_the_only_ledgered_child_is_parked():
+    """A parked child's ledger is frozen and stays incomplete, so without a
+    parked guard the escape would suppress the halt forever and the run would
+    poll instead of surfacing to a human."""
+    parked = child(8, 0, parked=True, status="Parked", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+        {"index": 2, "slug": "b", "summary": "second", "state": "todo", "pr": None},
+    ])
+    done = child(9, 1, state="CLOSED")
+    assert halt_reason([parked, done], []) == "no-runnable-work"
+
+
 def test_main_counts_a_child_with_an_in_flight_slice_as_in_flight(monkeypatch, capsys):
     kids = [
         child(9, 0, status="In Review", slices=[
@@ -3690,6 +3717,22 @@ def test_populate_slices_records_an_unparseable_ledger_without_falling_back(monk
     schedule._populate_slices(kids)
     assert kids[0]["slices"] is None
     assert kids[0]["ledger_error"] is not None
+
+
+def test_populate_slices_skips_closed_children(monkeypatch):
+    """run mode re-fetches every wake; a CLOSED child's ledger is never read by
+    any consumer, so fetching it is pure API cost."""
+    calls = []
+
+    def fake(args, cwd=None):
+        calls.append(args)
+        return {"comments": []}
+
+    monkeypatch.setattr(schedule.gh, "run_json", fake)
+    kids = [child(1, 0, state="CLOSED"), child(2, 1)]
+    schedule._populate_slices(kids)
+    assert len(calls) == 1
+    assert kids[0]["slices"] is None and kids[0]["ledger_error"] is None
 
 
 def test_schedule_main_requires_worktree_prefix():

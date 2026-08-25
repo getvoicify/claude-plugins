@@ -33,6 +33,8 @@ def child_dispatchable(child):
     Project Status can no longer carry drive liveness, because a child returns
     to In Progress between slices.
     """
+    if child.get("ledger_error"):
+        return False
     rows = _ledger(child)
     if rows is None:
         return child.get("pr") is None and child.get("status") != "In Progress"
@@ -45,6 +47,8 @@ def child_holds_slot(child):
     """Does this child occupy a max_parallel slot without being dispatchable?
 
     Named apart from `slices.holds_slot`, which takes ledger rows."""
+    if child.get("ledger_error"):
+        return False
     rows = _ledger(child)
     if rows is None:
         return child.get("pr") is None and child.get("status") == "In Progress"
@@ -151,7 +155,7 @@ def halt_reason(children, parks, threshold=3):
         and (
             (c.get("pr") or {}).get("state") == "OPEN"
             or c.get("status") == "In Progress"
-            or _incomplete_ledger(c)
+            or (not c["parked"] and _incomplete_ledger(c))
         )
         for c in children
     ):
@@ -430,6 +434,8 @@ def _populate_slices(children):
     for child in children:
         child["slices"] = None
         child["ledger_error"] = None
+        if child["state"] != "OPEN":
+            continue
         try:
             data = gh.run_json(
                 ["issue", "view", str(child["number"]), "--repo", child["repo"],
