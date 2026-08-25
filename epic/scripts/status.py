@@ -167,7 +167,7 @@ _PR_MAP_QUERY = """
 query($owner:String!,$name:String!){
   repository(owner:$owner,name:$name){
     pullRequests(first:100, orderBy:{field:UPDATED_AT, direction:DESC}){
-      nodes{ number state headRefName body closingIssuesReferences(first:100){nodes{number}} }
+      nodes{ number state title headRefName body closingIssuesReferences(first:100){nodes{number}} }
     }
   }
 }

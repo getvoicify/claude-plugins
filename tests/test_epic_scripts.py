@@ -2121,6 +2121,63 @@ def test_status_main_reports_per_child_slices_and_slice_drift(monkeypatch):
     ]
 
 
+def test_status_pr_map_query_selects_title():
+    """The actual field-selection gap: `slice_drift`'s title-ledger-mismatch
+    check reads `pr.get("title")`, but nothing proves the GraphQL query ever
+    asks GitHub for it. Mocking `gh.graphql` (as the tests below do) hands
+    back whatever dict the test wrote, title included, regardless of what
+    the query string requests — so those tests pass identically whether or
+    not `title` is really selected. This is the only assertion in the file
+    that actually pins the query text itself, mirroring
+    `schedule.py`'s `test_pr_map_query_selects_body`."""
+    assert "title" in status._PR_MAP_QUERY
+
+
+def test_title_ledger_mismatch_is_detectable_from_a_real_pr_map(monkeypatch):
+    """The title must actually arrive from the query. The hand-built-pr tests
+    exercise the comparison but would pass even if `title` were never fetched."""
+    nodes = [
+        {"number": 77, "state": "OPEN", "title": "[1/3] auth model",
+         "headRefName": "dark-mode-12-s2-routes", "body": "Part of #12",
+         "closingIssuesReferences": {"nodes": []}},
+    ]
+    monkeypatch.setattr(
+        status.gh, "graphql",
+        lambda q, **kw: {"repository": {"pullRequests": {"nodes": nodes}}},
+    )
+    mapping = status._fetch_pr_map("o/n", "dark-mode", [12])
+    kid = child(12, 0, status="In Review", pr=mapping[12], slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+        {"index": 2, "slug": "b", "summary": "second", "state": "in_flight", "pr": 77},
+        {"index": 3, "slug": "c", "summary": "third", "state": "todo", "pr": None},
+    ])
+    assert status.slice_drift([kid]) == [
+        {"child": 12, "kind": "title-ledger-mismatch"},
+    ]
+
+
+def test_title_ledger_match_from_a_real_pr_map_yields_no_drift(monkeypatch):
+    """Negative case for the same real-map path: a title that genuinely
+    agrees with the ledger's next slice must NOT be flagged. Without this,
+    the title-wiring fix could pass by making everything drift."""
+    nodes = [
+        {"number": 77, "state": "OPEN", "title": "[2/3] token refresh",
+         "headRefName": "dark-mode-12-s2-routes", "body": "Part of #12",
+         "closingIssuesReferences": {"nodes": []}},
+    ]
+    monkeypatch.setattr(
+        status.gh, "graphql",
+        lambda q, **kw: {"repository": {"pullRequests": {"nodes": nodes}}},
+    )
+    mapping = status._fetch_pr_map("o/n", "dark-mode", [12])
+    kid = child(12, 0, status="In Review", pr=mapping[12], slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+        {"index": 2, "slug": "b", "summary": "second", "state": "in_flight", "pr": 77},
+        {"index": 3, "slug": "c", "summary": "third", "state": "todo", "pr": None},
+    ])
+    assert status.slice_drift([kid]) == []
+
+
 # --- Review fixes: 4 defects + 2 minor follow-ups ---------------------------
 
 # 1 (Critical): verify_pin.py's content fetch must issue a real GET. `-f`
