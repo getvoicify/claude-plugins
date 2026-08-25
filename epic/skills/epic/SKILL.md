@@ -274,10 +274,14 @@ must not deadlock before the resume that synthesizes it. Three rules close it:
   close / Status = Done / sweep path.
 
 Synthesis rule: if the child's pin already carries a `## PR slices` section, rebuild
-the ledger from THAT section rather than synthesizing a single slice. Otherwise
-synthesize a one-slice ledger — `[>] 1.` naming the existing branch, and its PR if
-one is open. That child then continues exactly as before. A ledger that EXISTS but
-does not parse is never synthesized over: it parks.
+the ledger from THAT section — posted with the resumed slice's row already `[>]`,
+never all-`[ ]`, for the same reason the ledger above is born with slice 1 marked:
+an all-`[ ]` ledger reads idle the instant it posts, and `schedule.py` stops
+consulting Status once a ledger exists, so the resuming drive that already owns
+this child would see it re-enter the very next wave. Otherwise synthesize a
+one-slice ledger — `[>] 1.` naming the existing branch, and its PR if one is open.
+That child then continues exactly as before. A ledger that EXISTS but does not
+parse is never synthesized over: it parks.
 
 ## Epic-completion lifecycle (all modes)
 
