@@ -97,3 +97,57 @@ def parse(comment_body):
         raise LedgerError("ledger block has no rows")
     _validate(rows)
     return rows
+
+
+_UNMARKS = {"merged": "x", "in_flight": ">", "todo": " "}
+
+
+def render(rows):
+    """Render rows back to a full delimited ledger block."""
+    lines = [LEDGER_OPEN]
+    for row in rows:
+        line = f"- [{_UNMARKS[row['state']]}] {row['index']}. `{row['slug']}` — {row['summary']}"
+        if row["pr"] is not None:
+            pr_state = "MERGED" if row["state"] == "merged" else "OPEN"
+            line += f" — #{row['pr']} {pr_state}"
+        lines.append(line)
+    lines.append(LEDGER_CLOSE)
+    return "\n".join(lines)
+
+
+def _renumber(rows):
+    return [{**row, "index": i} for i, row in enumerate(rows, start=1)]
+
+
+def split_in_flight(rows, slug, summary):
+    """Insert `slug` as a not-started slice immediately after the in-flight one.
+
+    This is the budget-breach operation: the in-flight slice keeps the in-scope
+    part and its remainder becomes the next slice. Inserting AFTER the in-flight
+    row is what keeps the well-formedness invariant intact.
+    """
+    for position, row in enumerate(rows):
+        if row["state"] == "in_flight":
+            new = {"index": 0, "slug": slug, "summary": summary,
+                   "state": "todo", "pr": None}
+            out = _renumber([*rows[:position + 1], new, *rows[position + 1:]])
+            _validate(out)
+            return out
+    raise LedgerError("no in-flight slice to split")
+
+
+def replace_todo_tail(rows, new_tail):
+    """Replace every not-started slice with `new_tail`, renumbering.
+
+    Merged slices are immutable history and the in-flight slice is owned by a
+    drive; only the not-started tail may be re-planned.
+    """
+    kept = [r for r in rows if r["state"] != "todo"]
+    added = [
+        {"index": 0, "slug": item["slug"], "summary": item["summary"],
+         "state": "todo", "pr": None}
+        for item in new_tail
+    ]
+    out = _renumber([*kept, *added])
+    _validate(out)
+    return out

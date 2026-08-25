@@ -3074,3 +3074,71 @@ def test_parse_raises_when_merged_row_has_no_pr():
 def test_parse_raises_when_todo_row_has_a_pr():
     with pytest.raises(LedgerError):
         slices.parse(ledger("- [ ] 1. `a` — first — #7 OPEN"))
+
+
+def test_render_round_trips_with_parse():
+    body = ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [>] 2. `b` — second — #2 OPEN",
+        "- [ ] 3. `c` — third",
+    )
+    rows = slices.parse(body)
+    assert slices.parse(slices.render(rows)) == rows
+
+
+def test_render_emits_delimiters():
+    rendered = slices.render([
+        {"index": 1, "slug": "a", "summary": "first", "state": "todo", "pr": None},
+    ])
+    assert rendered.startswith("<!-- epic:slices v1 -->")
+    assert rendered.endswith("<!-- /epic:slices -->")
+
+
+def test_render_omits_pr_tail_for_in_flight_without_pr():
+    rendered = slices.render([
+        {"index": 1, "slug": "a", "summary": "first", "state": "in_flight", "pr": None},
+    ])
+    assert "- [>] 1. `a` — first" in rendered
+    assert "#" not in rendered
+
+
+def test_split_in_flight_inserts_remainder_after_and_renumbers():
+    rows = slices.parse(ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [>] 2. `b` — second",
+        "- [ ] 3. `c` — third",
+    ))
+    out = slices.split_in_flight(rows, "b-rest", "second, remainder")
+    assert [(s["index"], s["slug"], s["state"]) for s in out] == [
+        (1, "a", "merged"),
+        (2, "b", "in_flight"),
+        (3, "b-rest", "todo"),
+        (4, "c", "todo"),
+    ]
+    slices.parse(slices.render(out))
+
+
+def test_split_in_flight_raises_when_nothing_in_flight():
+    rows = slices.parse(ledger("- [ ] 1. `a` — first"))
+    with pytest.raises(LedgerError):
+        slices.split_in_flight(rows, "a-rest", "remainder")
+
+
+def test_replace_todo_tail_renumbers_and_preserves_history():
+    rows = slices.parse(ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [>] 2. `b` — second — #2 OPEN",
+        "- [ ] 3. `c` — third",
+        "- [ ] 4. `d` — fourth",
+    ))
+    out = slices.replace_todo_tail(rows, [{"slug": "z", "summary": "rethought"}])
+    assert [(s["index"], s["slug"]) for s in out] == [(1, "a"), (2, "b"), (3, "z")]
+
+
+def test_replace_todo_tail_accepts_empty_tail():
+    rows = slices.parse(ledger(
+        "- [>] 1. `a` — first — #1 OPEN",
+        "- [ ] 2. `b` — second",
+    ))
+    out = slices.replace_todo_tail(rows, [])
+    assert [s["slug"] for s in out] == ["a"]
