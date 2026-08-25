@@ -4,6 +4,7 @@ import subprocess
 import pytest
 
 import gh
+import slices
 from config import (
     ConfigError,
     parse_epic_config,
@@ -13,6 +14,7 @@ from config import (
 )
 from preflight import check
 from schedule import runnable, became_ready_at, merge_queue, halt_reason, park_signature
+from slices import LedgerError
 
 
 def test_run_json_parses_stdout(monkeypatch):
@@ -2974,3 +2976,101 @@ def test_fetch_carries_the_pr_number_alongside_state(monkeypatch):
 
     children, _ = _fetch("acme/planning", 42)
     assert children[0]["pr"] == {"state": "OPEN", "number": 34}
+
+
+def ledger(*rows):
+    return "\n".join(["<!-- epic:slices v1 -->", *rows, "<!-- /epic:slices -->"])
+
+
+def test_parse_reads_all_three_row_states():
+    body = ledger(
+        "- [x] 1. `auth-model` — users table + migration — #211 MERGED",
+        "- [>] 2. `token-refresh` — refresh endpoint + expiry — #214 OPEN",
+        "- [ ] 3. `session-wiring` — middleware hookup",
+    )
+    assert slices.parse(body) == [
+        {"index": 1, "slug": "auth-model", "summary": "users table + migration",
+         "state": "merged", "pr": 211},
+        {"index": 2, "slug": "token-refresh", "summary": "refresh endpoint + expiry",
+         "state": "in_flight", "pr": 214},
+        {"index": 3, "slug": "session-wiring", "summary": "middleware hookup",
+         "state": "todo", "pr": None},
+    ]
+
+
+def test_parse_reads_in_flight_row_without_pr():
+    body = ledger("- [>] 1. `auth-model` — users table")
+    assert slices.parse(body) == [
+        {"index": 1, "slug": "auth-model", "summary": "users table",
+         "state": "in_flight", "pr": None},
+    ]
+
+
+def test_parse_ignores_prose_around_the_block():
+    body = "Slice plan follows.\n\n" + ledger("- [ ] 1. `a` — first") + "\n\nsee pin."
+    assert [s["slug"] for s in slices.parse(body)] == ["a"]
+
+
+def test_parse_raises_when_no_ledger_block():
+    with pytest.raises(LedgerError):
+        slices.parse("just a normal comment")
+
+
+def test_parse_raises_on_unparseable_row():
+    with pytest.raises(LedgerError):
+        slices.parse(ledger("- [x] 1 auth-model no delimiters"))
+
+
+def test_parse_raises_on_empty_block():
+    with pytest.raises(LedgerError):
+        slices.parse(ledger())
+
+
+def test_parse_raises_when_todo_precedes_in_flight():
+    body = ledger(
+        "- [ ] 1. `a` — first",
+        "- [>] 2. `b` — second",
+    )
+    with pytest.raises(LedgerError):
+        slices.parse(body)
+
+
+def test_parse_raises_on_two_in_flight_rows():
+    body = ledger(
+        "- [>] 1. `a` — first",
+        "- [>] 2. `b` — second",
+    )
+    with pytest.raises(LedgerError):
+        slices.parse(body)
+
+
+def test_parse_raises_on_non_contiguous_indices():
+    body = ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [ ] 3. `c` — third",
+    )
+    with pytest.raises(LedgerError):
+        slices.parse(body)
+
+
+def test_parse_accepts_well_formed_merged_inflight_todo_sequence():
+    body = ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [x] 2. `b` — second — #2 MERGED",
+        "- [>] 3. `c` — third — #3 OPEN",
+        "- [ ] 4. `d` — fourth",
+        "- [ ] 5. `e` — fifth",
+    )
+    assert [s["state"] for s in slices.parse(body)] == [
+        "merged", "merged", "in_flight", "todo", "todo",
+    ]
+
+
+def test_parse_raises_when_merged_row_has_no_pr():
+    with pytest.raises(LedgerError):
+        slices.parse(ledger("- [x] 1. `a` — first"))
+
+
+def test_parse_raises_when_todo_row_has_a_pr():
+    with pytest.raises(LedgerError):
+        slices.parse(ledger("- [ ] 1. `a` — first — #7 OPEN"))
