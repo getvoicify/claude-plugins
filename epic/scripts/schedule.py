@@ -151,6 +151,7 @@ def halt_reason(children, parks, threshold=3):
         and (
             (c.get("pr") or {}).get("state") == "OPEN"
             or c.get("status") == "In Progress"
+            or _incomplete_ledger(c)
         )
         for c in children
     ):
@@ -418,6 +419,35 @@ def _populate_prs(children, pr_maps):
         }
 
 
+def _populate_slices(children):
+    """Attach each child's parsed ledger as `child["slices"]`.
+
+    None means the child has no ledger (pre-upgrade, or not yet posted) and the
+    legacy rules apply. An unparseable ledger is NOT None — it sets
+    `ledger_error` so the caller can park rather than silently fall back to the
+    legacy path, which would treat a corrupt ledger as no ledger at all.
+    """
+    for child in children:
+        child["slices"] = None
+        child["ledger_error"] = None
+        try:
+            data = gh.run_json(
+                ["issue", "view", str(child["number"]), "--repo", child["repo"],
+                 "--json", "comments"]
+            )
+        except gh.GhError as err:
+            child["ledger_error"] = err.stderr or str(err)
+            continue
+
+        comment = slices_mod.find_ledger_comment(data.get("comments") or [])
+        if comment is None:
+            continue
+        try:
+            child["slices"] = slices_mod.parse(comment["body"])
+        except slices_mod.LedgerError as err:
+            child["ledger_error"] = str(err)
+
+
 def _fetch_parks(children):
     """Machine-readable `epic-park:` trailers on every parked child's issue,
     read from the CHILD's own repo (cross-repo children may be parked in a
@@ -464,6 +494,7 @@ def main(argv=None):
             by_repo.setdefault(c["repo"], set()).add(c["number"])
         pr_maps = _fetch_pr_maps(by_repo, args.worktree_prefix)
         _populate_prs(children, pr_maps)
+        _populate_slices(children)
         parks = _fetch_parks(children)
     except gh.GhError as err:
         message = err.stderr or str(err)
@@ -473,13 +504,19 @@ def main(argv=None):
 
     in_flight = sum(
         1 for c in children
-        if c["state"] == "OPEN" and not c["parked"] and c["pr"] is None
-        and c.get("status") == "In Progress"
+        if c["state"] == "OPEN" and not c["parked"] and child_holds_slot(c)
     )
     wave = runnable(children, args.max_parallel, in_flight)
     queue = merge_queue(children)
     halt = halt_reason(children, parks)
-    print(json.dumps({"wave": wave, "merge_queue": queue, "halt": halt}))
+    ledger_errors = [
+        {"child": c["number"], "error": c["ledger_error"]}
+        for c in children if c.get("ledger_error")
+    ]
+    print(json.dumps({
+        "wave": wave, "merge_queue": queue, "halt": halt,
+        "ledger_errors": ledger_errors,
+    }))
     return 1 if halt else 0
 
 
