@@ -91,7 +91,9 @@ requests a Copilot review at PR creation and gates merge on its threads), strict
 `docs` dirs, `worktrees`
 (root, `max_concurrent`), `pr_budget` (`max_non_test_lines` — default 400 —
 `test_globs`, `exclude_globs`: the slice diff-size backstop, overridable per-epic in
-`epic-config`; absent, the built-in defaults apply and the fallback is NAMED in the
+`epic-config`; `config.py` merges the two layers over the built-in defaults PER KEY
+and always emits a full block, so an epic overriding one key never discards a
+repo's others; where a value fell through to a default, NAME the fallback in the
 report, the same shape as the existing missing-config path), and the `gates` catalog
 (each: `hook` = `pre-review` |
 `pr-test-plan`, `required_when`, `procedure`). Load it from the checkout of whichever
@@ -167,7 +169,7 @@ own acceptance criteria and its own failing-test-first cycle; tests ship INSIDE 
 slice they cover, never as a slice of their own. `N == 1` is legal and is exactly
 the pre-slice behaviour — it is never by itself a planning defect.
 
-Immediately after the step-3 pin, the driver posts a **second, separate**
+Immediately after the pin (setup step 3), the driver posts a **second, separate**
 child-issue comment — the ledger — delimited so `slices.py` can find and rewrite
 it in place. One comment, edited as slices land:
 
@@ -202,6 +204,14 @@ exactly the same reason: setting the mark INSIDE the drive would open a window �
 concurrent scheduler cycle starts it a SECOND time. That window is zero today and
 must stay zero. Drive-loop step 2 therefore only VERIFIES the mark and sets it if
 absent, which covers interactive resumes.
+
+**Before the ledger exists, Status carries liveness.** A fresh child has no row to
+mark — slice 1's row does not exist until setup posts the ledger — so for a child
+with NO ledger, Project Status = In Progress is the drive-liveness signal, exactly
+as it is today, and `schedule.py` keeps excluding an In-Progress child from the
+wave on that basis alone. The ledger takes over the instant setup posts it, born
+with slice 1 already marked (setup step 4), so the handover leaves no gap in which
+the child reads as idle.
 
 **Well-formedness (HARD).** Rows must read `[x]*`, then AT MOST ONE `[>]`, then
 `[ ]*`. Anything else — a `[ ]` ahead of the `[>]`, two `[>]` rows — is unparseable
@@ -367,7 +377,8 @@ Report only — no driving, and **read-only by default** (mutates NOTHING unless
   Done (→ In Progress, or Parked if it then parks).
 - Announce the chosen child + one-line reason. Set Project Status = **In Progress**,
   and write the `[>]` mark on slice `k`'s ledger row now, per the caller-sets-the-
-  mark rule — before the drive step, not inside it.
+  mark rule — before the drive step, not inside it. A child with no ledger YET has
+  no row to mark; Status carries liveness until setup posts the ledger born marked.
 
 ### Recovery — the ledger decides where to resume
 
@@ -382,7 +393,7 @@ through the ledger plus slice-PR discovery. For the child's next non-merged row
 | `next_slice(k)` | closed unmerged, branch survives | reuse the surviving slice branch; do NOT cut fresh |
 | `next_slice(k)` | closed unmerged, branch gone | re-cut slice `k` fresh from `origin/main` |
 | `next_slice(k)` | **no** slice-`k` PR in ANY state | drive-loop step 1 (cut-if-absent, else check out), then step 2 |
-| complete | — | close-out path, executed by the `run` loop's step-1 recovery |
+| complete | — | close-out path (`run`: step-1 recovery; interactive: execute it on selection) |
 | missing | — | synthesize per Migration |
 | unparseable | — | park (fail-closed) |
 
@@ -420,7 +431,7 @@ config leaves it blank).
 1. **Worktree** per HARD constraints, created on slice 1's branch.
 2. **Context**: `gh issue view` the child; read `spec` + `runbook` from the
    `docs_repo` checkout. Do NOT skim sibling children.
-3. **Step-1 pin (adversarial, iterative)**: dispatch a read-only adversarial
+3. **Pin (adversarial, iterative)**: dispatch a read-only adversarial
    reviewer subagent if your harness supports subagents (otherwise perform the
    review yourself inline, as a separate sequential pass) to attack the child's
    spec/runbook slice against current reality — verify every load-bearing claim
@@ -467,8 +478,14 @@ config leaves it blank).
    amendment, every assumption, AND any residual findings — as a child-issue
    comment before any code.
 4. **Ledger**: post the `## PR slices` list as the ledger comment — a SECOND,
-   separate child-issue comment in the delimited format above, every row `[ ]`.
-   This happens once, before any code, and is the child's slice state from then on.
+   separate child-issue comment in the delimited format above. It is **born with
+   slice 1 marked `[>]`** and every later row `[ ]`, never all-`[ ]`: `[>]` means
+   "a drive owns this slice right now", and at the moment setup posts the ledger
+   one does. An all-`[ ]` ledger would be idle-by-definition from the instant it
+   appears — and eligibility stops consulting Status the moment a ledger exists —
+   so the child would be waved a second time in the gap before drive-loop step 2
+   marks it. This happens once, before any code, and is the child's slice state
+   from then on.
 
 **Then, per slice `k`, until `slices.py` reports `complete`:**
 
@@ -486,9 +503,16 @@ config leaves it blank).
 3. **Budget check** — at first green, BEFORE the adversarial reviews, so a diff
    about to be split never burns two review rounds. Run `python
    epic/scripts/slices.py --repo <owner/name> --child <n> --budget-base origin/main`
-   with the repo's `pr_budget` values as `--max-non-test-lines` / `--test-glob` /
-   `--exclude-glob`; with no `pr_budget` block the built-in defaults apply and the
-   fallback is NAMED in the report. The metric is changed lines in non-test,
+   **from INSIDE the child's worktree, with slice `k`'s branch checked out** —
+   HARD. `HEAD` is the right-hand side of the budget diff and `slices.py` diffs
+   whatever directory invoked it, so run from the plain repo checkout it compares
+   `origin/main` against a `HEAD` that IS roughly `origin/main`, reports a
+   near-empty diff, and passes the budget silently — the backstop never fires and
+   nothing errors to tell you. Pass `config.py`'s resolved `pr_budget` values as
+   `--max-non-test-lines` / `--test-glob` /
+   `--exclude-glob`; that block is always fully populated (epic-config override
+   over repo `epic.yaml` over built-in defaults, merged per key), and where a value
+   fell through to a default, NAME the fallback in the report. The metric is changed lines in non-test,
    non-generated files — test volume is reported but never gated, since gating it
    would penalize the TDD this driver mandates. `budget.over_budget` true → the
    budget-breach procedure below, bounded by `RESLICE_ATTEMPTS` (1). A SECOND breach
@@ -507,7 +531,7 @@ config leaves it blank).
    Implementer fixes; re-run BOTH reviewers on the amended diff, feeding each round
    to `converge.py`. Stop on `converged`; on `progress`, run another round; on
    `no_progress`, run one more round to confirm — a single `no_progress` is not
-   a stall, only two consecutive ones are (same rule as the setup step-3 pin).
+   a stall, only two consecutive ones are (same rule as the pin at setup step 3).
    Residual (non-blocking) nits are recorded in the PR body, not loop fuel. There
    is NO round budget. When work is delegated, trust-but-verify every
    subagent summary. The
@@ -611,8 +635,8 @@ A STALL is two consecutive `no_progress` verdicts from `converge.py`. A stall is
 treated as a PIN FAULT until proven otherwise:
 
 1. Re-run `verify_pin.py` over the pin; surface every `stale` claim.
-2. Re-run the step-3 reviewer against the PLAN, not the diff, supplying the
-   stalled findings as evidence.
+2. Re-run the pin's adversarial reviewer (setup step 3) against the PLAN, not
+   the diff, supplying the stalled findings as evidence.
 3. Pin amends → post the amendment as a child comment, reset the convergence
    history, restart the loop. Bounded by `REPIN_ATTEMPTS` (1) **per slice** — a
    second re-pin ON THE SAME SLICE means the problem is not the pin. Per slice, not
@@ -793,8 +817,11 @@ An orchestrator loop. Each cycle:
    parse, or whose ledger fetch failed: comment `FAILED: <the parse diagnostic>` on
    the child with the usual `epic-park:` trailer, set Status = **Parked**, leave
    worktree + PR intact, and do not drive it again this run. `schedule.py` REPORTS
-   the corrupt ledger and nothing else consumes that field, so skipping this is what
-   would let a corrupt ledger be quietly driven over — the fail-closed guarantee has
+   the corrupt ledger and nothing else consumes that field: a child whose ledger
+   does not parse is neither eligible nor slot-holding, so left unparked it does not
+   get driven over — it STALLS SILENTLY, sitting outside both the wave and the slot
+   accounting with nothing that will ever surface it. Parking is what makes the
+   failure visible and gives a human the diagnostic; the fail-closed guarantee has
    to survive the JSON boundary. Siblings continue; a park never stalls the wave.
 3. Dispatch one **drive subagent per wave member, in parallel**, if your harness
    supports subagents; otherwise drive the wave sequentially, in-session, in the
@@ -802,11 +829,15 @@ An orchestrator loop. Each cycle:
    queue, so the merge queue can't order this step). `--serial` forces the
    sequential path. **Before each child's drive subagent starts** (or, in the
    serial path, before driving it inline), do BOTH, HARD and in this order: set that
-   child's Project Status = **In Progress**, and write the `[>]` mark on the slice
-   about to be driven. Neither is optional. `halt_reason()`'s live-work escape keys
-   off the Status value; `schedule.py`'s slot count and its own-child exclusion now
-   key off the `[>]` row, because Status oscillates back to In Progress between
-   slices and can no longer tell an implementing child from an idle one. Skipping
+   child's Project Status = **In Progress**, and — when the child already HAS a
+   ledger — write the `[>]` mark on the slice
+   about to be driven. Neither is optional. A child with no ledger yet has no row
+   to mark, and needs none: Status alone excludes it until setup posts the ledger
+   born marked. `halt_reason()`'s live-work escape keys
+   off the Status value; once a ledger exists `schedule.py`'s slot count and its
+   own-child exclusion
+   key off the `[>]` row instead, because Status oscillates back to In Progress
+   between slices and can no longer tell an implementing child from an idle one. Skipping
    either means a just-started, not-yet-PR-opened
    child looks identical to an untouched Todo child on the very next cycle, so it
    gets dispatched a SECOND time — two drive subagents then race on the same
