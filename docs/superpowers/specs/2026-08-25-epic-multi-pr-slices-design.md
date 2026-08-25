@@ -1,7 +1,7 @@
 # Epic plugin: many small PRs per child issue
 
 **Date:** 2026-08-25
-**Status:** Approved design (rev 3, post two adversarial review rounds), pending implementation plan
+**Status:** Approved design (rev 4, post three adversarial review rounds), pending implementation plan
 
 ## Problem
 
@@ -126,11 +126,31 @@ actively-implementing child and an idle between-slices child would look
 identical.
 
 So the `[>]`-without-PR row carries it instead: it means *a drive owns this
-slice right now*. The mark is set **at dispatch (drive-loop step 2)**, not when
-the branch is cut — on both the step-1 and the step-7b paths, so its semantics
-are identical for slice 1 and for slices ≥ 2. A child whose next non-merged row
-is `[ ]` is idle and dispatchable; a child whose next non-merged row is `[>]` is
-not.
+slice right now*. A child whose next non-merged row is `[ ]` is idle and
+dispatchable; a child whose next non-merged row is `[>]` is not.
+
+**The DISPATCHER sets the mark, not the drive (HARD).** The run loop — or the
+interactive driver — writes the `[>]` row immediately before starting the drive
+subagent, mirroring `SKILL.md:457-459`, which sets Status = In Progress
+*"Before each child's drive subagent starts"* and calls it HARD for exactly this
+reason. Setting it inside the drive instead would open a window — a `git fetch`
+wide — in which a dispatched child's next row still reads `[ ]` and a concurrent
+scheduler cycle re-dispatches it. That window is zero today; it must stay zero.
+Drive-loop step 2 therefore *verifies* the mark and sets it only if absent,
+which covers interactive resumes.
+
+### Well-formedness (HARD, enforced by `parse()`)
+
+Rows must appear in the order `[x]*` then **at most one** `[>]` then `[ ]*`.
+Anything else — a `[ ]` ahead of the `[>]`, two `[>]` rows — is unparseable and
+parks.
+
+This is not tidiness. Eligibility and `in_flight` both key off *the first
+non-merged row*; if an amendment could insert an unstarted row ahead of the
+in-flight one, a child with an open slice PR would read as idle, release its
+slot, and be double-dispatched. The amendment rules below carry the
+corresponding constraint: new slices may only be inserted **after** the
+in-flight slice.
 
 `schedule.py`'s pure functions do no I/O (`schedule.py:1-2`), so every signal
 they consume must be derivable from what `main()` fetched. The ledger is.
@@ -143,7 +163,9 @@ nothing else records it.
 - **Merged slices are immutable history.** Never rewritten, never removed.
 - **The in-flight slice may be split** — this is what a budget breach does. Its
   remainder becomes a new slice inserted after it.
-- **Unstarted slices may be freely re-planned.**
+- **Unstarted slices may be freely re-planned** — but only ever inserted,
+  reordered, or removed **after** the in-flight slice, per the well-formedness
+  invariant above.
 
 Every amendment posts as a child comment naming what changed and why, in the
 same shape as a pin amendment.
@@ -274,9 +296,8 @@ ledger comment.
 1. Cut `${worktree_prefix}-<n>-s<k>-<slug>` from freshly-fetched `origin/main`
    and check it out **in the child's existing worktree** — cut-if-absent, else
    just check out. No ledger mark here.
-2. Mark the slice `[>]` (no PR number) — this is the dispatch mark and the
-   drive-liveness signal; it is set here on **both** the step-1 and step-7b
-   paths. Then the implementer subagent: TDD to the slice's acceptance criteria, full suite
+2. Verify the `[>]` mark the dispatcher set; set it if absent (interactive
+   resume). Then the implementer subagent: TDD to the slice's acceptance criteria, full suite
    green. It is handed the budget up front and instructed to stop and report
    rather than exceed it.
 3. **Budget check**, at first green, before the adversarial reviews — so a diff
@@ -294,14 +315,34 @@ ledger comment.
    a. rewrite the ledger row to `[x] … #<pr> MERGED`;
    b. if slices remain, cut and check out slice `k+1`'s branch from freshly
       fetched `origin/main` **in the same worktree** — still `[ ]` in the ledger,
-      because the dispatch mark belongs to step 2;
+      because the mark belongs to the dispatcher;
    c. only then delete slice `k`'s branch — git refuses to delete a branch that
       is checked out in a worktree, so (b) must precede (c);
    d. set Project Status back to **In Progress**;
-   e. loop to step 2, which sets the `[>]` mark for slice `k+1`.
+   e. **hand off — and the handoff differs by mode** (see below).
 
    The ledger rewrite is (a), first, deliberately: a crash anywhere after it
    leaves a recoverable state, because the merge is already recorded.
+
+### Who owns which step (HARD)
+
+The per-slice loop must not be read as one actor looping. `SKILL.md:494-500`
+establishes that merging is the one serialized step and everything upstream runs
+across the wave concurrently; `SKILL.md:502-510` forbids a drive subagent from
+rebasing for merge, arming `--auto`, or merging. A literal "loop to step 2" would
+put slice `k+1`'s whole implementation — implementer subagent, budget check,
+review rounds, PR-open — inside the width-1 merge-queue executor. That is the
+serialization architecture inverted.
+
+**In `run`:** the drive subagent owns steps 1–5 and returns. The run loop owns
+steps 6–7. At 7e the merge-phase executor **returns**; the child's next row is
+now `[ ]`, so it re-enters the wave on the next cycle and a *fresh* drive
+subagent picks it up at step 1. Merge-queue marshalling never implements
+anything.
+
+**In interactive `next` / `<child#>`:** after 7d, **STOP** and report `slice
+k/N` plus the ledger. Steps 7b and 7c still run, so the branch teardown is legal
+and the worktree is left on slice `k+1`'s branch ready for the next invocation.
 
 Only when the ledger is complete does the child issue close (the final slice's
 `Closes #<n>` does it), Project Status become **Done**, and the worktree get
@@ -358,6 +399,18 @@ discovery instead:
 | complete | — | close-out path, executed by the `run` loop's step-1 recovery |
 | missing | — | synthesize per "Migration" |
 | unparseable | — | park (fail-closed) |
+
+**The table is evaluated every cycle, for every incomplete-ledger child.**
+`run`'s step-1 recovery does this — it is not a crash-only path. Because
+`in_flight` is now derived from ledger rows rather than PR state, a `[>]` row
+whose PR reality contradicts it would otherwise hold a `max_parallel` slot
+forever: a human closing a slice PR unmerged leaves `[>] k … OPEN` standing, the
+watch's `pr-closed` event only stops watching (`SKILL.md:473-474`), and the
+abandoned-child heuristic never matches (it keys on Status In Progress with no
+PR; this child is In Review with a dead PR). So a `[>]` row contradicted by
+discovered PR state is acted on **that same cycle** — MERGED goes to step 7,
+CLOSED-unmerged goes to the resume-or-park rows below under the existing
+ambiguity rule (`SKILL.md:194`) — never left waiting on a clock.
 
 **The MERGED row is routine, not exotic.** The merge phase arms
 `gh pr merge <pr> --auto` (`SKILL.md:411`), so a slice merges asynchronously —
@@ -508,6 +561,9 @@ The decomposition review criterion changes from "does this fit in one PR?" to
 
 - ledger parse and render round-trip across all three row states;
 - a malformed ledger raises rather than returning an empty list;
+- **well-formedness**: `[ ]` before `[>]` raises; two `[>]` rows raise;
+  `[x] [x] [>] [ ] [ ]` parses;
+- an amendment inserting a slice before the in-flight slice is rejected;
 - `next_slice` and `is_complete` across empty, partial, and complete ledgers;
 - `budget` honours `test_globs` and `exclude_globs`;
 - a one-slice ledger is valid and completes normally.
@@ -542,7 +598,12 @@ The decomposition review criterion changes from "does this fit in one PR?" to
 - a ledger-less In-Progress child is a resume candidate, not a permanent
   `in_flight` occupant;
 - a ledger-less child whose pin has a `## PR slices` section rebuilds the ledger
-  from the pin rather than synthesizing one slice.
+  from the pin rather than synthesizing one slice;
+- a `[>] k … OPEN` row whose PR was closed unmerged does not hold a slot
+  indefinitely — it is resumed or parked on the next cycle;
+- **mode split**: in `run`, a non-final MERGED returns from the merge executor
+  and the child re-enters the wave with `[ ]` as its next row; interactive
+  `next` stops after 7d with the worktree on slice `k+1`'s branch.
 
 **`preflight.py`**
 
