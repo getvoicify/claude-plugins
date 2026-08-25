@@ -8,8 +8,13 @@ no longer carry it, because a child returns to In Progress between slices — an
 actively-implementing child and an idle between-slices child would look
 identical. An `in_flight` row means a drive owns that slice right now.
 """
+import argparse
 import fnmatch
+import json
 import re
+import sys
+
+import gh
 
 LEDGER_OPEN = "<!-- epic:slices v1 -->"
 LEDGER_CLOSE = "<!-- /epic:slices -->"
@@ -262,3 +267,89 @@ def budget(numstat_text, test_globs=None, exclude_globs=None, max_non_test_lines
         "over_budget": non_test > ceiling,
         "non_test_files": sorted(non_test_files),
     }
+
+
+def find_ledger_comment(comments):
+    """The most recent child-issue comment containing a ledger block."""
+    found = [c for c in comments if LEDGER_OPEN in (c.get("body") or "")]
+    if not found:
+        return None
+    return max(found, key=lambda c: c.get("createdAt") or "")
+
+
+def _fetch_comments(repo, child):
+    data = gh.run_json(
+        ["issue", "view", str(child), "--repo", repo, "--json", "comments"]
+    )
+    return data.get("comments") or []
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Report a child issue's slice ledger.")
+    parser.add_argument("--repo", required=True)
+    parser.add_argument("--child", type=int, required=True)
+    parser.add_argument("--budget-base", help="Run the diff budget against this ref.")
+    parser.add_argument("--max-non-test-lines", type=int, default=None)
+    parser.add_argument("--test-glob", action="append", default=None, dest="test_globs")
+    parser.add_argument("--exclude-glob", action="append", default=None, dest="exclude_globs")
+    args = parser.parse_args(argv)
+
+    try:
+        comments = _fetch_comments(args.repo, args.child)
+    except gh.GhError as err:
+        message = err.stderr or str(err)
+        print(json.dumps({"error": message}))
+        sys.stderr.write(message + "\n")
+        return 2
+
+    comment = find_ledger_comment(comments)
+    if comment is None:
+        print(json.dumps({"ledger": "missing"}))
+        return 1
+
+    try:
+        rows = parse(comment["body"])
+    except LedgerError as err:
+        # Fail-closed: an unparseable ledger is never "complete". Exit 2 so the
+        # caller parks rather than proceeding on a guess.
+        print(json.dumps({"error": str(err), "ledger": "unparseable"}))
+        sys.stderr.write(str(err) + "\n")
+        return 2
+
+    nxt = next_slice(rows)
+
+    budget_report = None
+    if args.budget_base:
+        try:
+            numstat = gh.run_git(
+                ["diff", "--numstat", "--no-renames", f"{args.budget_base}...HEAD"]
+            )
+        except gh.GhError as err:
+            message = err.stderr or str(err)
+            print(json.dumps({"error": message}))
+            sys.stderr.write(message + "\n")
+            return 2
+        budget_report = budget(
+            numstat,
+            test_globs=args.test_globs,
+            exclude_globs=args.exclude_globs,
+            max_non_test_lines=args.max_non_test_lines,
+        )
+
+    print(json.dumps({
+        "comment_id": comment.get("id"),
+        "slices": rows,
+        "next": None if nxt is None else {
+            "index": nxt["index"], "slug": nxt["slug"],
+            "state": nxt["state"], "pr": nxt["pr"],
+        },
+        "complete": is_complete(rows),
+        "total": len(rows),
+        "merged": sum(1 for r in rows if r["state"] == "merged"),
+        "budget": budget_report,
+    }))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
