@@ -8,6 +8,7 @@ no longer carry it, because a child returns to In Progress between slices — an
 actively-implementing child and an idle between-slices child would look
 identical. An `in_flight` row means a drive owns that slice right now.
 """
+import fnmatch
 import re
 
 LEDGER_OPEN = "<!-- epic:slices v1 -->"
@@ -211,3 +212,53 @@ def holds_slot(rows):
     """
     nxt = next_slice(rows)
     return nxt is not None and nxt["state"] == "in_flight"
+
+
+DEFAULT_MAX_NON_TEST_LINES = 400
+DEFAULT_TEST_GLOBS = ("tests/**", "**/*_test.py", "**/test_*.py", "**/*.test.ts")
+DEFAULT_EXCLUDE_GLOBS = ("*.lock", "**/__snapshots__/**", "**/generated/**")
+
+
+def _matches(path, globs):
+    # fnmatch's `*` crosses `/`, which is what makes `tests/**` and
+    # `**/*_test.py` both behave as intended here without a pathlib version
+    # dependency. Patterns are therefore deliberately loose, not strict globs.
+    return any(fnmatch.fnmatch(path, pattern) for pattern in globs)
+
+
+def budget(numstat_text, test_globs=None, exclude_globs=None, max_non_test_lines=None):
+    """Partition `git diff --numstat` output into test / excluded / counted lines.
+
+    Only non-test, non-generated lines are gated. Test volume is reported but
+    never gated: the driver mandates outside-in TDD, so gating on it would
+    penalize the discipline it enforces.
+    """
+    test_globs = tuple(DEFAULT_TEST_GLOBS if test_globs is None else test_globs)
+    exclude_globs = tuple(DEFAULT_EXCLUDE_GLOBS if exclude_globs is None else exclude_globs)
+    ceiling = DEFAULT_MAX_NON_TEST_LINES if max_non_test_lines is None else max_non_test_lines
+
+    non_test = test = excluded = 0
+    non_test_files = []
+    for line in (numstat_text or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) != 3:
+            continue
+        added, deleted, path = parts
+        changed = 0 if added == "-" or deleted == "-" else int(added) + int(deleted)
+
+        if _matches(path, exclude_globs):
+            excluded += changed
+        elif _matches(path, test_globs):
+            test += changed
+        else:
+            non_test += changed
+            non_test_files.append(path)
+
+    return {
+        "non_test_lines": non_test,
+        "test_lines": test,
+        "excluded_lines": excluded,
+        "max_non_test_lines": ceiling,
+        "over_budget": non_test > ceiling,
+        "non_test_files": sorted(non_test_files),
+    }
