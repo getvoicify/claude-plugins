@@ -833,6 +833,7 @@ def test_parse_claims_none():
 
 # Task 11: status.py — drift, sweep plan, completion
 
+import status
 from status import drift, epic_complete, sweep_plan
 
 
@@ -894,6 +895,68 @@ def test_sweep_plan_skips_merged_pr_without_branch():
 
 def test_epic_complete_empty_list_is_true():
     assert epic_complete([]) is True
+
+
+# Task 11: slice_drift — ledger states that contradict reality. A closed or
+# Done child with slices outstanding is the unrecoverable case the
+# fail-closed design exists to prevent, so it is reported loudly rather than
+# inferred away.
+
+def test_slice_drift_flags_a_done_child_with_an_incomplete_ledger():
+    kids = [child(9, 0, state="CLOSED", status="Done", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+        {"index": 2, "slug": "b", "summary": "second", "state": "todo", "pr": None},
+    ])]
+    assert status.slice_drift(kids) == [
+        {"child": 9, "kind": "done-with-incomplete-ledger"},
+    ]
+
+
+def test_slice_drift_accepts_a_done_child_with_a_complete_ledger():
+    kids = [child(9, 0, state="CLOSED", status="Done", slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+    ])]
+    assert status.slice_drift(kids) == []
+
+
+def test_slice_drift_flags_a_pr_title_that_disagrees_with_the_ledger():
+    kids = [child(9, 0, status="In Review",
+                  pr={"number": 77, "state": "OPEN", "title": "[1/3] auth model"},
+                  slices=[
+                      {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+                      {"index": 2, "slug": "b", "summary": "second",
+                       "state": "in_flight", "pr": 77},
+                  ])]
+    assert status.slice_drift(kids) == [
+        {"child": 9, "kind": "title-ledger-mismatch"},
+    ]
+
+
+def test_slice_drift_accepts_a_matching_pr_title():
+    kids = [child(9, 0, status="In Review",
+                  pr={"number": 77, "state": "OPEN", "title": "[2/2] token refresh"},
+                  slices=[
+                      {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+                      {"index": 2, "slug": "b", "summary": "second",
+                       "state": "in_flight", "pr": 77},
+                  ])]
+    assert status.slice_drift(kids) == []
+
+
+def test_slice_drift_ignores_children_without_a_ledger():
+    assert status.slice_drift([child(9, 0, status="Done", state="CLOSED")]) == []
+
+
+def test_slice_drift_flags_an_unparseable_ledger():
+    """Fix round 2, Important 3: the brief's interface line promised an
+    `unparseable-ledger` kind that its own Step 3 code never produced. A
+    child whose ledger comment failed to parse sets `ledger_error` and
+    leaves `slices=None` — that must be reported, not silently skipped by
+    the `rows is None` check."""
+    kids = [child(9, 0, ledger_error="unparseable ledger row: '- [x] bad'")]
+    assert status.slice_drift(kids) == [
+        {"child": 9, "kind": "unparseable-ledger"},
+    ]
 
 
 # Task 18: CLI entry points for the deterministic core.
@@ -1872,8 +1935,13 @@ def test_status_main_reports_complete_and_drift(monkeypatch):
     # fixed return value.
     responses = iter([data, {"repository": {"pullRequests": {"nodes": []}}}])
     monkeypatch.setattr(gh_module, "graphql", lambda query, **kw: next(responses))
+    # Fix round 2: main() now calls _populate_slices(children,
+    # include_closed=True), so this CLOSED child's ledger IS fetched too
+    # (unlike schedule.py, which skips CLOSED children by default). Mock it
+    # rather than let it shell out for real.
+    monkeypatch.setattr(gh_module, "run_json", lambda args, cwd=None: {"comments": []})
 
-    rc = main(["--epic", "42", "--repo", "acme/planning"])
+    rc = main(["--epic", "42", "--repo", "acme/planning", "--worktree-prefix", "dark-mode"])
     assert rc == 0
     result = json.loads(captured[0])
     # The one child is CLOSED, so the epic is complete — but its Status field
@@ -1907,11 +1975,16 @@ def test_status_main_sweep_plan_only_when_flag_passed(monkeypatch):
          "closingIssuesReferences": {"nodes": [{"number": 3}]}},
     ]}}}
 
+    # Fix round 2: main() now calls _populate_slices(children,
+    # include_closed=True), so this CLOSED child's ledger IS fetched too.
+    # Mock it rather than let it shell out for real.
+    monkeypatch.setattr(gh_module, "run_json", lambda args, cwd=None: {"comments": []})
+
     responses_no_flag = iter([data, pr_map])
     monkeypatch.setattr(gh_module, "graphql", lambda query, **kw: next(responses_no_flag))
     captured = []
     monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
-    rc = main(["--epic", "42", "--repo", "acme/planning"])
+    rc = main(["--epic", "42", "--repo", "acme/planning", "--worktree-prefix", "dark-mode"])
     assert rc == 0
     assert json.loads(captured[0])["sweep_plan"] == []
 
@@ -1919,7 +1992,8 @@ def test_status_main_sweep_plan_only_when_flag_passed(monkeypatch):
     monkeypatch.setattr(gh_module, "graphql", lambda query, **kw: next(responses_with_flag))
     captured2 = []
     monkeypatch.setattr("builtins.print", lambda x: captured2.append(x))
-    rc = main(["--epic", "42", "--repo", "acme/planning", "--sweep-plan"])
+    rc = main(["--epic", "42", "--repo", "acme/planning", "--worktree-prefix", "dark-mode",
+               "--sweep-plan"])
     assert rc == 0
     assert json.loads(captured2[0])["sweep_plan"] == [
         {"child": 3, "action": "remove-worktree", "branch": "dark-mode-3"}
@@ -1966,10 +2040,15 @@ def test_status_main_finds_pr_for_child_homed_in_a_different_repo(monkeypatch):
         assert (kw["owner"], kw["name"]) == ("acme", "worker"), kw
         return pr_map_worker
     monkeypatch.setattr(gh_module, "graphql", fake_graphql)
+    # Fix round 2: main() now calls _populate_slices(children,
+    # include_closed=True), so this CLOSED child's ledger IS fetched too.
+    # Mock it rather than let it shell out for real.
+    monkeypatch.setattr(gh_module, "run_json", lambda args, cwd=None: {"comments": []})
     captured = []
     monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
 
-    rc = main(["--epic", "42", "--repo", "acme/planning", "--sweep-plan"])
+    rc = main(["--epic", "42", "--repo", "acme/planning", "--worktree-prefix", "dark-mode",
+               "--sweep-plan"])
     assert rc == 0
     result = json.loads(captured[0])
     assert result["sweep_plan"] == [
@@ -1986,9 +2065,279 @@ def test_status_main_exits_two_on_gherror(monkeypatch):
     captured = []
     monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
 
-    rc = main(["--epic", "42", "--repo", "acme/planning"])
+    rc = main(["--epic", "42", "--repo", "acme/planning", "--worktree-prefix", "dark-mode"])
     assert rc == 2
     assert "error" in json.loads(captured[0])
+
+
+# --- Task 11 extension: status.py must see slice PRs too -------------------
+# status.py had its own PR-map implementation, built only around
+# closingIssuesReferences. A non-final slice PR says `Part of #<n>` and
+# therefore deliberately does NOT close its issue, so watch_report() (which
+# only reports a child whose pr.state == "OPEN") could never see one.
+# Reusing schedule.py's discovery — rather than a second copy of it — is
+# the fix; this test pins that a slice PR now shows up in status.py's own
+# PR map.
+
+def test_status_fetch_pr_map_makes_a_non_final_slice_pr_visible(monkeypatch):
+    import status
+
+    nodes = [
+        {"number": 90, "state": "OPEN", "headRefName": "dark-mode-12-s1-model",
+         "body": "Part of #12", "closingIssuesReferences": {"nodes": []}},
+    ]
+    monkeypatch.setattr(
+        status.gh, "graphql",
+        lambda q, **kw: {"repository": {"pullRequests": {"nodes": nodes}}},
+    )
+    mapping = status._fetch_pr_map("o/n", "dark-mode", [12])
+    assert mapping[12]["number"] == 90
+
+
+def test_status_main_requires_worktree_prefix():
+    import status
+    with pytest.raises(SystemExit):
+        status.main(["--epic", "1", "--repo", "o/n"])
+
+
+def test_status_main_reports_per_child_slices_and_slice_drift(monkeypatch):
+    """The brief's own content: `main()` populates each child's ledger,
+    reports a `slices` summary per child, and includes `slice_drift` at the
+    top level. Neither is covered by the pure-function `slice_drift` tests
+    above, since those call `status.slice_drift` directly rather than going
+    through `main()`'s wiring."""
+    import status
+
+    data = {
+        "repository": {"issue": {
+            "state": "OPEN",
+            "projectItems": {"nodes": []},
+            "subIssues": {"nodes": [
+                {"number": 3, "state": "OPEN",
+                 "projectItems": {"nodes": [{"status": {"name": "In Progress"}}]}},
+            ]},
+        }}
+    }
+    pr_map = {"repository": {"pullRequests": {"nodes": []}}}
+    responses = iter([data, pr_map])
+    monkeypatch.setattr(gh_module, "graphql", lambda query, **kw: next(responses))
+
+    ledger_body = "\n".join([
+        "<!-- epic:slices v1 -->",
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [ ] 2. `b` — second",
+        "<!-- /epic:slices -->",
+    ])
+    monkeypatch.setattr(
+        gh_module, "run_json",
+        lambda args, cwd=None: {"comments": [
+            {"id": "c1", "body": ledger_body, "createdAt": "x"}
+        ]},
+    )
+    captured = []
+    monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
+
+    rc = status.main(["--epic", "42", "--repo", "acme/planning",
+                       "--worktree-prefix", "dark-mode"])
+    assert rc == 0
+    result = json.loads(captured[0])
+    assert result["slice_drift"] == []
+    assert result["children"] == [
+        {"number": 3, "slices": {"merged": 1, "total": 2, "complete": False}}
+    ]
+
+
+def test_status_main_flags_a_closed_child_with_an_incomplete_ledger(monkeypatch):
+    """Fix round 2, Critical 1: `_populate_slices` used to skip every
+    non-OPEN child unconditionally, so a CLOSED child's ledger was never
+    fetched and `done-with-incomplete-ledger` — the flagship case this
+    design exists to catch — was unreachable through `main()`. `status.py`
+    now calls `_populate_slices(children, include_closed=True)`. This drives
+    `status.main()` end to end with a genuinely CLOSED child, rather than
+    hand-building a child dict that already has `slices` set — main() can
+    never produce that shortcut on its own."""
+    import status
+
+    data = {
+        "repository": {"issue": {
+            "state": "OPEN",
+            "projectItems": {"nodes": []},
+            "subIssues": {"nodes": [
+                {"number": 9, "state": "CLOSED",
+                 "projectItems": {"nodes": [{"status": {"name": "Done"}}]}},
+            ]},
+        }}
+    }
+    pr_map = {"repository": {"pullRequests": {"nodes": []}}}
+    responses = iter([data, pr_map])
+    monkeypatch.setattr(gh_module, "graphql", lambda query, **kw: next(responses))
+
+    ledger_body = "\n".join([
+        "<!-- epic:slices v1 -->",
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [ ] 2. `b` — second",
+        "<!-- /epic:slices -->",
+    ])
+    monkeypatch.setattr(
+        gh_module, "run_json",
+        lambda args, cwd=None: {"comments": [
+            {"id": "c1", "body": ledger_body, "createdAt": "x"}
+        ]},
+    )
+    captured = []
+    monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
+
+    rc = status.main(["--epic", "42", "--repo", "acme/planning",
+                       "--worktree-prefix", "dark-mode"])
+    assert rc == 0
+    result = json.loads(captured[0])
+    assert result["slice_drift"] == [
+        {"child": 9, "kind": "done-with-incomplete-ledger"},
+    ]
+
+
+def test_fetch_carries_the_pr_title_so_slice_drift_can_see_it(monkeypatch):
+    """Fix round 2, Critical 2: round 1 added `title` to the query, but
+    `_fetch` rebuilt `child["pr"]` with only `state` and `number`,
+    discarding it — so `title-ledger-mismatch` was still dead through
+    `main()`. This goes through `_fetch` itself (not a hand-built `pr`
+    dict, which is what round 1's tests did) to prove the title now
+    actually survives into what `slice_drift` reads."""
+    from status import _fetch
+
+    data = {
+        "repository": {"issue": {
+            "state": "OPEN",
+            "projectItems": {"nodes": []},
+            "subIssues": {"nodes": [
+                {"number": 12, "state": "OPEN", "projectItems": {"nodes": []}},
+            ]},
+        }}
+    }
+    pr_map = {"repository": {"pullRequests": {"nodes": [
+        {"number": 77, "state": "OPEN", "title": "[1/3] auth model",
+         "headRefName": "dark-mode-12-s2-routes", "body": "Part of #12",
+         "closingIssuesReferences": {"nodes": []}},
+    ]}}}
+    responses = iter([data, pr_map])
+    monkeypatch.setattr(gh_module, "graphql", lambda query, **kw: next(responses))
+
+    children, _ = _fetch("acme/planning", 42, "dark-mode")
+    # _fetch alone never populates a ledger — that's _populate_slices's job.
+    # Attach one here so slice_drift has something to compare the title
+    # against, without needing a second gh.run_json round trip.
+    children[0]["slices"] = [
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+        {"index": 2, "slug": "b", "summary": "second", "state": "in_flight", "pr": 77},
+        {"index": 3, "slug": "c", "summary": "third", "state": "todo", "pr": None},
+    ]
+    assert status.slice_drift(children) == [
+        {"child": 12, "kind": "title-ledger-mismatch"},
+    ]
+
+
+def test_status_main_reports_unparseable_ledger_as_slice_drift(monkeypatch):
+    """Fix round 2, Important 3: driven through `main()`, a child whose
+    ledger comment does not parse must appear in the payload's
+    `slice_drift` — not be silently indistinguishable from a child with no
+    ledger at all."""
+    import status
+
+    data = {
+        "repository": {"issue": {
+            "state": "OPEN",
+            "projectItems": {"nodes": []},
+            "subIssues": {"nodes": [
+                {"number": 9, "state": "OPEN", "projectItems": {"nodes": []}},
+            ]},
+        }}
+    }
+    pr_map = {"repository": {"pullRequests": {"nodes": []}}}
+    responses = iter([data, pr_map])
+    monkeypatch.setattr(gh_module, "graphql", lambda query, **kw: next(responses))
+
+    # Row ordering violation (todo before in-flight) forces slices.parse to
+    # raise LedgerError — the same malformed shape used by
+    # test_populate_slices_records_an_unparseable_ledger_without_falling_back.
+    bad_ledger = "\n".join([
+        "<!-- epic:slices v1 -->",
+        "- [ ] 1. `a` — first",
+        "- [>] 2. `b` — second",
+        "<!-- /epic:slices -->",
+    ])
+    monkeypatch.setattr(
+        gh_module, "run_json",
+        lambda args, cwd=None: {"comments": [
+            {"id": "c1", "body": bad_ledger, "createdAt": "x"}
+        ]},
+    )
+    captured = []
+    monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
+
+    rc = status.main(["--epic", "42", "--repo", "acme/planning",
+                       "--worktree-prefix", "dark-mode"])
+    assert rc == 0
+    result = json.loads(captured[0])
+    assert result["slice_drift"] == [
+        {"child": 9, "kind": "unparseable-ledger"},
+    ]
+
+
+def test_status_pr_map_query_selects_title():
+    """The actual field-selection gap: `slice_drift`'s title-ledger-mismatch
+    check reads `pr.get("title")`, but nothing proves the GraphQL query ever
+    asks GitHub for it. Mocking `gh.graphql` (as the tests below do) hands
+    back whatever dict the test wrote, title included, regardless of what
+    the query string requests — so those tests pass identically whether or
+    not `title` is really selected. This is the only assertion in the file
+    that actually pins the query text itself, mirroring
+    `schedule.py`'s `test_pr_map_query_selects_body`."""
+    assert "title" in status._PR_MAP_QUERY
+
+
+def test_title_ledger_mismatch_is_detectable_from_a_real_pr_map(monkeypatch):
+    """The title must actually arrive from the query. The hand-built-pr tests
+    exercise the comparison but would pass even if `title` were never fetched."""
+    nodes = [
+        {"number": 77, "state": "OPEN", "title": "[1/3] auth model",
+         "headRefName": "dark-mode-12-s2-routes", "body": "Part of #12",
+         "closingIssuesReferences": {"nodes": []}},
+    ]
+    monkeypatch.setattr(
+        status.gh, "graphql",
+        lambda q, **kw: {"repository": {"pullRequests": {"nodes": nodes}}},
+    )
+    mapping = status._fetch_pr_map("o/n", "dark-mode", [12])
+    kid = child(12, 0, status="In Review", pr=mapping[12], slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+        {"index": 2, "slug": "b", "summary": "second", "state": "in_flight", "pr": 77},
+        {"index": 3, "slug": "c", "summary": "third", "state": "todo", "pr": None},
+    ])
+    assert status.slice_drift([kid]) == [
+        {"child": 12, "kind": "title-ledger-mismatch"},
+    ]
+
+
+def test_title_ledger_match_from_a_real_pr_map_yields_no_drift(monkeypatch):
+    """Negative case for the same real-map path: a title that genuinely
+    agrees with the ledger's next slice must NOT be flagged. Without this,
+    the title-wiring fix could pass by making everything drift."""
+    nodes = [
+        {"number": 77, "state": "OPEN", "title": "[2/3] token refresh",
+         "headRefName": "dark-mode-12-s2-routes", "body": "Part of #12",
+         "closingIssuesReferences": {"nodes": []}},
+    ]
+    monkeypatch.setattr(
+        status.gh, "graphql",
+        lambda q, **kw: {"repository": {"pullRequests": {"nodes": nodes}}},
+    )
+    mapping = status._fetch_pr_map("o/n", "dark-mode", [12])
+    kid = child(12, 0, status="In Review", pr=mapping[12], slices=[
+        {"index": 1, "slug": "a", "summary": "first", "state": "merged", "pr": 1},
+        {"index": 2, "slug": "b", "summary": "second", "state": "in_flight", "pr": 77},
+        {"index": 3, "slug": "c", "summary": "third", "state": "todo", "pr": None},
+    ])
+    assert status.slice_drift([kid]) == []
 
 
 # --- Review fixes: 4 defects + 2 minor follow-ups ---------------------------
@@ -3048,15 +3397,19 @@ def test_status_cli_includes_the_watch_report(tmp_path, monkeypatch, capsys):
     children = [{"number": 12, "state": "OPEN", "repo": "o/n", "status": "In Review",
                  "pr": {"state": "OPEN", "number": 34}, "branch": "feat/12"}]
     monkeypatch.setattr(status, "_fetch",
-                        lambda repo, epic: (children, {"state": "OPEN", "status": None}))
+                        lambda repo, epic, prefix: (children, {"state": "OPEN", "status": None}))
     monkeypatch.setattr(status, "_now", lambda: _NOW)
     monkeypatch.setenv("EPIC_WATCH_DIR", str(tmp_path))
     watch_state.save("o/n", 34, {
         "fingerprint": {"head": "a"}, "step": 4, "errors": 0,
         "last_activity_at": "2026-08-22T10:13:00+00:00", "last_changed": ["checks"],
     }, str(tmp_path))
+    # main() now also calls _populate_slices(children) alongside PR
+    # population: child 12 is OPEN, so it issues one `issue view --json
+    # comments` call. This child has no ledger comment.
+    monkeypatch.setattr(gh_module, "run_json", lambda args, cwd=None: {"comments": []})
 
-    code = status.main(["--epic", "1", "--repo", "o/n"])
+    code = status.main(["--epic", "1", "--repo", "o/n", "--worktree-prefix", "dark-mode"])
     payload = json.loads(capsys.readouterr().out)
     assert code == 0
     assert payload["watches"] == [
@@ -3079,15 +3432,21 @@ def test_status_cli_survives_a_corrupt_cursor_for_one_child(tmp_path, monkeypatc
     children = [{"number": 12, "state": "CLOSED", "repo": "o/n", "status": "Done",
                  "pr": {"state": "OPEN", "number": 34}, "branch": "feat/12"}]
     monkeypatch.setattr(status, "_fetch",
-                        lambda repo, epic: (children, {"state": "OPEN", "status": None}))
+                        lambda repo, epic, prefix: (children, {"state": "OPEN", "status": None}))
     monkeypatch.setattr(status, "_now", lambda: _NOW)
     monkeypatch.setenv("EPIC_WATCH_DIR", str(tmp_path))
     watch_state.save("o/n", 34, {
         "fingerprint": {"head": "a"}, "step": 4, "errors": 0,
         "last_activity_at": "2026-08-22T10:13:00", "last_changed": ["checks"],
     }, str(tmp_path))
+    # Fix round 2: child 12 is CLOSED, but main() now calls
+    # _populate_slices(children, include_closed=True), so this child's
+    # ledger IS fetched too (this comment was stale after that change —
+    # round 1 was written when CLOSED children were always skipped). Mock
+    # it rather than let it shell out for real.
+    monkeypatch.setattr(gh_module, "run_json", lambda args, cwd=None: {"comments": []})
 
-    code = status.main(["--epic", "1", "--repo", "o/n"])
+    code = status.main(["--epic", "1", "--repo", "o/n", "--worktree-prefix", "dark-mode"])
     payload = json.loads(capsys.readouterr().out)
     assert code == 0
     assert payload["complete"] is True
@@ -3165,8 +3524,12 @@ def test_fetch_carries_the_pr_number_alongside_state(monkeypatch):
     responses = iter([data, pr_map])
     monkeypatch.setattr(gh_module, "graphql", lambda query, **kw: next(responses))
 
-    children, _ = _fetch("acme/planning", 42)
-    assert children[0]["pr"] == {"state": "OPEN", "number": 34}
+    children, _ = _fetch("acme/planning", 42, "dark-mode")
+    # Fix round 2, Critical 2: child["pr"] also carries "title" now (so
+    # slice_drift can read it) — this fixture's PR node has none, so it
+    # comes through as None. The dict is still pinned by exact equality,
+    # not loosened to a subset check.
+    assert children[0]["pr"] == {"state": "OPEN", "number": 34, "title": None}
 
 
 def ledger(*rows):
