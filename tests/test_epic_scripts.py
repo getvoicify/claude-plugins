@@ -3142,3 +3142,30 @@ def test_replace_todo_tail_accepts_empty_tail():
     ))
     out = slices.replace_todo_tail(rows, [])
     assert [s["slug"] for s in out] == ["a"]
+
+
+def test_render_rejects_a_summary_that_would_not_round_trip():
+    rows = [{"index": 1, "slug": "z", "summary": "tidy up — #3 OPEN",
+             "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_rejects_a_summary_containing_a_newline():
+    rows = [{"index": 1, "slug": "z", "summary": "first\nsecond",
+             "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_allows_a_summary_merely_mentioning_an_issue_number():
+    """Only a trailing PR-tail lookalike is ambiguous; a mid-summary #12 is fine."""
+    rows = [{"index": 1, "slug": "z", "summary": "port #12 to the new API",
+             "state": "todo", "pr": None}]
+    assert slices.parse(slices.render(rows)) == rows
+
+
+def test_replace_todo_tail_rejects_an_amendment_that_empties_the_ledger():
+    rows = slices.parse(ledger("- [ ] 1. `a` — first", "- [ ] 2. `b` — second"))
+    with pytest.raises(LedgerError):
+        slices.replace_todo_tail(rows, [])

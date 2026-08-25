@@ -22,6 +22,8 @@ _ROW_RE = re.compile(
     r"(?: — #(?P<pr>\d+) (?P<pr_state>MERGED|OPEN))?$"
 )
 
+_BAD_SUMMARY_RE = re.compile(r"\s—\s#\d+\s(?:MERGED|OPEN)$")
+
 
 class LedgerError(ValueError):
     """A ledger exists but does not parse.
@@ -55,6 +57,8 @@ def _row(match):
 
 
 def _validate(rows):
+    if not rows:
+        raise LedgerError("ledger must have at least one slice")
     for expected, row in enumerate(rows, start=1):
         if row["index"] != expected:
             raise LedgerError(
@@ -106,6 +110,10 @@ def render(rows):
     """Render rows back to a full delimited ledger block."""
     lines = [LEDGER_OPEN]
     for row in rows:
+        if "\n" in row["summary"] or _BAD_SUMMARY_RE.search(row["summary"]):
+            raise LedgerError(
+                f"slice {row['index']} summary would not round-trip: {row['summary']!r}"
+            )
         line = f"- [{_UNMARKS[row['state']]}] {row['index']}. `{row['slug']}` — {row['summary']}"
         if row["pr"] is not None:
             pr_state = "MERGED" if row["state"] == "merged" else "OPEN"
