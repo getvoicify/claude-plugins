@@ -4,6 +4,7 @@ import subprocess
 import pytest
 
 import gh
+import slices
 from config import (
     ConfigError,
     parse_epic_config,
@@ -13,6 +14,7 @@ from config import (
 )
 from preflight import check
 from schedule import runnable, became_ready_at, merge_queue, halt_reason, park_signature
+from slices import LedgerError
 
 
 def test_run_json_parses_stdout(monkeypatch):
@@ -2974,3 +2976,312 @@ def test_fetch_carries_the_pr_number_alongside_state(monkeypatch):
 
     children, _ = _fetch("acme/planning", 42)
     assert children[0]["pr"] == {"state": "OPEN", "number": 34}
+
+
+def ledger(*rows):
+    return "\n".join(["<!-- epic:slices v1 -->", *rows, "<!-- /epic:slices -->"])
+
+
+def test_parse_reads_all_three_row_states():
+    body = ledger(
+        "- [x] 1. `auth-model` — users table + migration — #211 MERGED",
+        "- [>] 2. `token-refresh` — refresh endpoint + expiry — #214 OPEN",
+        "- [ ] 3. `session-wiring` — middleware hookup",
+    )
+    assert slices.parse(body) == [
+        {"index": 1, "slug": "auth-model", "summary": "users table + migration",
+         "state": "merged", "pr": 211},
+        {"index": 2, "slug": "token-refresh", "summary": "refresh endpoint + expiry",
+         "state": "in_flight", "pr": 214},
+        {"index": 3, "slug": "session-wiring", "summary": "middleware hookup",
+         "state": "todo", "pr": None},
+    ]
+
+
+def test_parse_reads_in_flight_row_without_pr():
+    body = ledger("- [>] 1. `auth-model` — users table")
+    assert slices.parse(body) == [
+        {"index": 1, "slug": "auth-model", "summary": "users table",
+         "state": "in_flight", "pr": None},
+    ]
+
+
+def test_parse_ignores_prose_around_the_block():
+    body = "Slice plan follows.\n\n" + ledger("- [ ] 1. `a` — first") + "\n\nsee pin."
+    assert [s["slug"] for s in slices.parse(body)] == ["a"]
+
+
+def test_parse_raises_when_no_ledger_block():
+    with pytest.raises(LedgerError):
+        slices.parse("just a normal comment")
+
+
+def test_parse_raises_on_unparseable_row():
+    with pytest.raises(LedgerError):
+        slices.parse(ledger("- [x] 1 auth-model no delimiters"))
+
+
+def test_parse_raises_on_empty_block():
+    with pytest.raises(LedgerError):
+        slices.parse(ledger())
+
+
+def test_parse_raises_when_todo_precedes_in_flight():
+    body = ledger(
+        "- [ ] 1. `a` — first",
+        "- [>] 2. `b` — second",
+    )
+    with pytest.raises(LedgerError):
+        slices.parse(body)
+
+
+def test_parse_raises_on_two_in_flight_rows():
+    body = ledger(
+        "- [>] 1. `a` — first",
+        "- [>] 2. `b` — second",
+    )
+    with pytest.raises(LedgerError):
+        slices.parse(body)
+
+
+def test_parse_raises_on_non_contiguous_indices():
+    body = ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [ ] 3. `c` — third",
+    )
+    with pytest.raises(LedgerError):
+        slices.parse(body)
+
+
+def test_parse_accepts_well_formed_merged_inflight_todo_sequence():
+    body = ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [x] 2. `b` — second — #2 MERGED",
+        "- [>] 3. `c` — third — #3 OPEN",
+        "- [ ] 4. `d` — fourth",
+        "- [ ] 5. `e` — fifth",
+    )
+    assert [s["state"] for s in slices.parse(body)] == [
+        "merged", "merged", "in_flight", "todo", "todo",
+    ]
+
+
+def test_parse_raises_when_merged_row_has_no_pr():
+    with pytest.raises(LedgerError):
+        slices.parse(ledger("- [x] 1. `a` — first"))
+
+
+def test_parse_raises_when_todo_row_has_a_pr():
+    with pytest.raises(LedgerError):
+        slices.parse(ledger("- [ ] 1. `a` — first — #7 OPEN"))
+
+
+def test_render_round_trips_with_parse():
+    body = ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [>] 2. `b` — second — #2 OPEN",
+        "- [ ] 3. `c` — third",
+    )
+    rows = slices.parse(body)
+    assert slices.parse(slices.render(rows)) == rows
+
+
+def test_render_emits_delimiters():
+    rendered = slices.render([
+        {"index": 1, "slug": "a", "summary": "first", "state": "todo", "pr": None},
+    ])
+    assert rendered.startswith("<!-- epic:slices v1 -->")
+    assert rendered.endswith("<!-- /epic:slices -->")
+
+
+def test_render_omits_pr_tail_for_in_flight_without_pr():
+    rendered = slices.render([
+        {"index": 1, "slug": "a", "summary": "first", "state": "in_flight", "pr": None},
+    ])
+    assert "- [>] 1. `a` — first" in rendered
+    assert "#" not in rendered
+
+
+def test_split_in_flight_inserts_remainder_after_and_renumbers():
+    rows = slices.parse(ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [>] 2. `b` — second",
+        "- [ ] 3. `c` — third",
+    ))
+    out = slices.split_in_flight(rows, "b-rest", "second, remainder")
+    assert [(s["index"], s["slug"], s["state"]) for s in out] == [
+        (1, "a", "merged"),
+        (2, "b", "in_flight"),
+        (3, "b-rest", "todo"),
+        (4, "c", "todo"),
+    ]
+    slices.parse(slices.render(out))
+
+
+def test_split_in_flight_raises_when_nothing_in_flight():
+    rows = slices.parse(ledger("- [ ] 1. `a` — first"))
+    with pytest.raises(LedgerError):
+        slices.split_in_flight(rows, "a-rest", "remainder")
+
+
+def test_replace_todo_tail_renumbers_and_preserves_history():
+    rows = slices.parse(ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [>] 2. `b` — second — #2 OPEN",
+        "- [ ] 3. `c` — third",
+        "- [ ] 4. `d` — fourth",
+    ))
+    out = slices.replace_todo_tail(rows, [{"slug": "z", "summary": "rethought"}])
+    assert [(s["index"], s["slug"]) for s in out] == [(1, "a"), (2, "b"), (3, "z")]
+
+
+def test_replace_todo_tail_accepts_empty_tail():
+    rows = slices.parse(ledger(
+        "- [>] 1. `a` — first — #1 OPEN",
+        "- [ ] 2. `b` — second",
+    ))
+    out = slices.replace_todo_tail(rows, [])
+    assert [s["slug"] for s in out] == ["a"]
+
+
+def test_render_rejects_a_summary_that_would_not_round_trip():
+    rows = [{"index": 1, "slug": "z", "summary": "tidy up — #3 OPEN",
+             "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_rejects_a_summary_containing_a_newline():
+    rows = [{"index": 1, "slug": "z", "summary": "first\nsecond",
+             "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_allows_a_summary_merely_mentioning_an_issue_number():
+    """Only a trailing PR-tail lookalike is ambiguous; a mid-summary #12 is fine."""
+    rows = [{"index": 1, "slug": "z", "summary": "port #12 to the new API",
+             "state": "todo", "pr": None}]
+    assert slices.parse(slices.render(rows)) == rows
+
+
+def test_replace_todo_tail_rejects_an_amendment_that_empties_the_ledger():
+    rows = slices.parse(ledger("- [ ] 1. `a` — first", "- [ ] 2. `b` — second"))
+    with pytest.raises(LedgerError):
+        slices.replace_todo_tail(rows, [])
+
+
+def test_render_rejects_a_pr_tail_hidden_by_trailing_whitespace():
+    """parse() strips the line, so trailing space would turn this back into a
+    real PR tail — the guard must run on the stripped summary."""
+    rows = [{"index": 1, "slug": "z", "summary": "tidy up — #3 OPEN ",
+             "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_rejects_a_summary_with_trailing_whitespace():
+    rows = [{"index": 1, "slug": "z", "summary": "tidy up ",
+             "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_rejects_an_in_flight_summary_that_would_fabricate_a_pr():
+    """Without the guard this round-trips SILENTLY with pr=3 invented."""
+    rows = [{"index": 1, "slug": "z", "summary": "wait — #3 OPEN ",
+             "state": "in_flight", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_rejects_a_summary_containing_the_closing_delimiter():
+    """Silent truncation, not a park: parse() would stop at the delimiter and
+    drop slice 2, making is_complete() true with work outstanding."""
+    rows = [
+        {"index": 1, "slug": "a", "summary": "see <!-- /epic:slices --> here",
+         "state": "todo", "pr": None},
+        {"index": 2, "slug": "b", "summary": "second", "state": "todo", "pr": None},
+    ]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_rejects_an_empty_summary():
+    rows = [{"index": 1, "slug": "z", "summary": "", "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_rejects_a_slug_containing_a_backtick():
+    rows = [{"index": 1, "slug": "a`b", "summary": "first", "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_rejects_an_interior_carriage_return():
+    """parse() splits on \\r, so this would become two rows."""
+    rows = [{"index": 1, "slug": "z", "summary": "a\rb", "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_next_slice_returns_first_non_merged():
+    rows = slices.parse(ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [ ] 2. `b` — second",
+        "- [ ] 3. `c` — third",
+    ))
+    assert slices.next_slice(rows)["slug"] == "b"
+
+
+def test_next_slice_returns_none_when_all_merged():
+    rows = slices.parse(ledger("- [x] 1. `a` — first — #1 MERGED"))
+    assert slices.next_slice(rows) is None
+
+
+def test_is_complete_true_only_when_every_slice_merged():
+    done = slices.parse(ledger("- [x] 1. `a` — first — #1 MERGED"))
+    partial = slices.parse(ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [ ] 2. `b` — second",
+    ))
+    assert slices.is_complete(done) is True
+    assert slices.is_complete(partial) is False
+
+
+def test_is_dispatchable_true_when_next_row_is_todo():
+    rows = slices.parse(ledger(
+        "- [x] 1. `a` — first — #1 MERGED",
+        "- [ ] 2. `b` — second",
+    ))
+    assert slices.is_dispatchable(rows) is True
+    assert slices.holds_slot(rows) is False
+
+
+def test_holds_slot_true_when_next_row_is_in_flight_with_pr():
+    rows = slices.parse(ledger("- [>] 1. `a` — first — #7 OPEN"))
+    assert slices.holds_slot(rows) is True
+    assert slices.is_dispatchable(rows) is False
+
+
+def test_holds_slot_true_when_next_row_is_in_flight_without_pr():
+    """A drive mid-implementation owns the slice just as much as an open PR
+    does. This is the double-dispatch guard."""
+    rows = slices.parse(ledger("- [>] 1. `a` — first"))
+    assert slices.holds_slot(rows) is True
+    assert slices.is_dispatchable(rows) is False
+
+
+def test_complete_ledger_is_neither_dispatchable_nor_holding():
+    rows = slices.parse(ledger("- [x] 1. `a` — first — #1 MERGED"))
+    assert slices.is_dispatchable(rows) is False
+    assert slices.holds_slot(rows) is False
+
+
+def test_single_slice_ledger_is_valid_and_completes():
+    rows = slices.parse(ledger("- [ ] 1. `only` — the whole child"))
+    assert slices.is_complete(rows) is False
+    assert slices.is_dispatchable(rows) is True
+    merged = slices.parse(ledger("- [x] 1. `only` — the whole child — #9 MERGED"))
+    assert slices.is_complete(merged) is True
