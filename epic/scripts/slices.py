@@ -106,8 +106,8 @@ def parse(comment_body):
 _UNMARKS = {"merged": "x", "in_flight": ">", "todo": " "}
 
 
-def render(rows):
-    """Render rows back to a full delimited ledger block."""
+def _render_rows(rows):
+    """Render rows to a ledger text block without validation."""
     lines = [LEDGER_OPEN]
     for row in rows:
         stripped = row["summary"].strip()
@@ -126,6 +126,22 @@ def render(rows):
         lines.append(line)
     lines.append(LEDGER_CLOSE)
     return "\n".join(lines)
+
+
+def render(rows):
+    """Render rows to a ledger block, asserting the block reads back identically.
+
+    The explicit guards in `_render_rows` catch the common malformed summaries
+    with a precise message. This round-trip assertion is the backstop: it closes
+    the whole class of inputs that would render cleanly but re-parse into
+    something else — most importantly a summary containing the closing
+    delimiter, which `parse()` truncates at, silently dropping later slices and
+    making `is_complete()` true while work remains unwritten.
+    """
+    text = _render_rows(rows)
+    if parse(text) != rows:
+        raise LedgerError("ledger rows would not round-trip through render/parse")
+    return text
 
 
 def _renumber(rows):

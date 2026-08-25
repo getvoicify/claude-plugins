@@ -3193,3 +3193,34 @@ def test_render_rejects_an_in_flight_summary_that_would_fabricate_a_pr():
              "state": "in_flight", "pr": None}]
     with pytest.raises(LedgerError):
         slices.render(rows)
+
+
+def test_render_rejects_a_summary_containing_the_closing_delimiter():
+    """Silent truncation, not a park: parse() would stop at the delimiter and
+    drop slice 2, making is_complete() true with work outstanding."""
+    rows = [
+        {"index": 1, "slug": "a", "summary": "see <!-- /epic:slices --> here",
+         "state": "todo", "pr": None},
+        {"index": 2, "slug": "b", "summary": "second", "state": "todo", "pr": None},
+    ]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_rejects_an_empty_summary():
+    rows = [{"index": 1, "slug": "z", "summary": "", "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_rejects_a_slug_containing_a_backtick():
+    rows = [{"index": 1, "slug": "a`b", "summary": "first", "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
+
+
+def test_render_rejects_an_interior_carriage_return():
+    """parse() splits on \\r, so this would become two rows."""
+    rows = [{"index": 1, "slug": "z", "summary": "a\rb", "state": "todo", "pr": None}]
+    with pytest.raises(LedgerError):
+        slices.render(rows)
