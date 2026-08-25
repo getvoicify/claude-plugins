@@ -10,6 +10,7 @@ from config import (
     ConfigError,
     parse_epic_config,
     resolve_gates,
+    resolve_pr_budget,
     resolve_project,
     validate_prefix,
 )
@@ -111,6 +112,90 @@ def test_resolve_gates_skips_names_absent_from_this_catalog():
     applicable, skipped = resolve_gates(["screenshot", "migration"], catalog)
     assert [g["name"] for g in applicable] == ["screenshot"]
     assert skipped == ["migration"]
+
+
+def test_resolve_pr_budget_defaults_when_absent_everywhere():
+    assert resolve_pr_budget(None, None) == {
+        "max_non_test_lines": slices.DEFAULT_MAX_NON_TEST_LINES,
+        "test_globs": list(slices.DEFAULT_TEST_GLOBS),
+        "exclude_globs": list(slices.DEFAULT_EXCLUDE_GLOBS),
+    }
+
+
+def test_resolve_pr_budget_repo_only():
+    repo = {"max_non_test_lines": 200, "test_globs": ["spec/**"]}
+    result = resolve_pr_budget(None, repo)
+    assert result["max_non_test_lines"] == 200
+    assert result["test_globs"] == ["spec/**"]
+    assert result["exclude_globs"] == list(slices.DEFAULT_EXCLUDE_GLOBS)
+
+
+def test_resolve_pr_budget_epic_only():
+    epic = {"max_non_test_lines": 50}
+    result = resolve_pr_budget(epic, None)
+    assert result["max_non_test_lines"] == 50
+    assert result["test_globs"] == list(slices.DEFAULT_TEST_GLOBS)
+    assert result["exclude_globs"] == list(slices.DEFAULT_EXCLUDE_GLOBS)
+
+
+def test_resolve_pr_budget_merges_per_key_not_whole_block():
+    # GUARDS: a whole-block replacement bug. The epic-config here overrides
+    # ONLY max_non_test_lines, so the repo's test_globs/exclude_globs must
+    # survive untouched rather than being discarded wholesale.
+    repo = {
+        "max_non_test_lines": 200,
+        "test_globs": ["spec/**"],
+        "exclude_globs": ["**/*.snap"],
+    }
+    epic = {"max_non_test_lines": 75}
+    result = resolve_pr_budget(epic, repo)
+    assert result == {
+        "max_non_test_lines": 75,  # epic-config wins over repo
+        "test_globs": ["spec/**"],  # repo survives: epic didn't set it
+        "exclude_globs": ["**/*.snap"],  # repo survives: epic didn't set it
+    }
+
+
+@pytest.mark.parametrize("bad_block", ["nope", 0, ["a", "b"]])
+def test_resolve_pr_budget_rejects_non_mapping_block(bad_block):
+    with pytest.raises(ConfigError, match="pr_budget"):
+        resolve_pr_budget(bad_block, None)
+
+
+@pytest.mark.parametrize("bad_value", [-1, "400", 1.5])
+def test_resolve_pr_budget_rejects_bad_max_non_test_lines(bad_value):
+    with pytest.raises(ConfigError, match="max_non_test_lines"):
+        resolve_pr_budget({"max_non_test_lines": bad_value}, None)
+
+
+@pytest.mark.parametrize("key", ["test_globs", "exclude_globs"])
+@pytest.mark.parametrize("bad_value", ["not-a-list", [1, 2], [None]])
+def test_resolve_pr_budget_rejects_bad_globs(key, bad_value):
+    with pytest.raises(ConfigError, match=key):
+        resolve_pr_budget({key: bad_value}, None)
+
+
+def test_config_main_includes_pr_budget_defaults_when_absent(monkeypatch, tmp_path):
+    # GUARDS: main() actually wiring resolve_pr_budget into the resolved
+    # config output, not just the pure function working in isolation.
+    from config import main
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".agents").mkdir()
+    (tmp_path / ".agents" / "epic.yaml").write_text("planning:\n  project: 9\n", encoding="utf-8")
+
+    monkeypatch.setattr(gh_module, "run_json", lambda args, cwd=None: {"body": BODY})
+    captured = []
+    monkeypatch.setattr("builtins.print", lambda x: captured.append(x))
+
+    rc = main(["--epic", "42", "--repo", "acme/planning"])
+    assert rc == 0
+    result = json.loads(captured[0])
+    assert result["pr_budget"] == {
+        "max_non_test_lines": slices.DEFAULT_MAX_NON_TEST_LINES,
+        "test_globs": list(slices.DEFAULT_TEST_GLOBS),
+        "exclude_globs": list(slices.DEFAULT_EXCLUDE_GLOBS),
+    }
 
 
 def test_check_passes_when_clean():

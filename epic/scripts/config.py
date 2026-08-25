@@ -12,6 +12,7 @@ except ImportError:  # pragma: no cover - install path
     raise
 
 import gh
+import slices
 
 _BLOCK = re.compile(r"```epic-config\s*\n(.*?)```", re.DOTALL)
 _TASK_LIST = re.compile(r"^\s*-\s*\[[ xX]\]\s*#\d+", re.MULTILINE)
@@ -52,6 +53,48 @@ def resolve_project(epic_cfg, planning):
 def validate_prefix(prefix):
     if not _PREFIX.match(prefix or ""):
         raise ConfigError("invalid worktree_prefix (must be kebab-case)")
+
+
+_PR_BUDGET_KEYS = ("max_non_test_lines", "test_globs", "exclude_globs")
+
+
+def resolve_pr_budget(epic_budget, repo_budget):
+    """Merge the `pr_budget` block per key.
+
+    Precedence: epic-config override > repo epic.yaml > built-in defaults
+    (`slices.DEFAULT_*`). A key present in a higher-precedence layer replaces
+    only that key — an epic overriding `max_non_test_lines` alone must not
+    discard a repo's `test_globs`/`exclude_globs`, so this merges key-by-key
+    rather than swapping in the whole block.
+    """
+    result = {
+        "max_non_test_lines": slices.DEFAULT_MAX_NON_TEST_LINES,
+        "test_globs": list(slices.DEFAULT_TEST_GLOBS),
+        "exclude_globs": list(slices.DEFAULT_EXCLUDE_GLOBS),
+    }
+    for label, block in (
+        ("epic.yaml pr_budget", repo_budget),
+        ("epic-config pr_budget", epic_budget),
+    ):
+        if block is None:
+            continue
+        if not isinstance(block, dict):
+            raise ConfigError(f"{label} is not a mapping")
+        for key in _PR_BUDGET_KEYS:
+            if key not in block:
+                continue
+            value = block[key]
+            if key == "max_non_test_lines":
+                if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                    raise ConfigError(
+                        f"{label}.max_non_test_lines must be a non-negative int"
+                    )
+            elif not isinstance(value, list) or not all(
+                isinstance(item, str) for item in value
+            ):
+                raise ConfigError(f"{label}.{key} must be a list of strings")
+            result[key] = value
+    return result
 
 
 def resolve_gates(names, catalog):
@@ -111,6 +154,7 @@ def main(argv=None):
         project = resolve_project(epic_cfg, planning)
         catalog = layer2.get("gates") or {}
         applicable, skipped = resolve_gates(epic_cfg.get("gates"), catalog)
+        pr_budget = resolve_pr_budget(epic_cfg.get("pr_budget"), layer2.get("pr_budget"))
     except ConfigError as exc:
         message = str(exc)
         print(json.dumps({"error": message}))
@@ -132,6 +176,7 @@ def main(argv=None):
         "docs_repo": epic_cfg.get("docs_repo"),
         "max_parallel": epic_cfg.get("max_parallel", 3),
         "gates": {"applicable": applicable, "skipped": sorted(skipped)},
+        "pr_budget": pr_budget,
     }
     print(json.dumps(result, sort_keys=True))
     return 0
