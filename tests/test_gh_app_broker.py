@@ -4,6 +4,7 @@ import http.server
 import json
 import os
 import pathlib
+import socket
 import stat
 import subprocess
 import sys
@@ -484,6 +485,83 @@ def test_load_config_expands_a_tilde_in_the_private_key_path(monkeypatch, tmp_pa
 
     assert "~" not in expanded
     assert expanded == str(pathlib.Path.home() / "keys" / "app.pem")
+
+
+def test_every_api_call_is_bounded_by_a_timeout():
+    with mock.patch("urllib.request.urlopen", return_value=_response({"id": 42})) as urlopen:
+        broker.installation_id("getvoicify", "claude-plugins", "jwt-token")
+
+    assert urlopen.call_args.kwargs.get("timeout") == broker.DEFAULT_API_TIMEOUT_SECONDS
+
+
+def test_the_default_timeout_is_short_enough_that_git_never_looks_hung():
+    assert 0 < broker.DEFAULT_API_TIMEOUT_SECONDS <= 30
+
+
+def test_the_api_timeout_is_overridable_for_testing(monkeypatch):
+    monkeypatch.setenv("GH_APP_API_TIMEOUT", "0.25")
+
+    assert broker.api_timeout() == 0.25
+
+
+def test_a_nonsense_timeout_override_falls_back_to_the_default(monkeypatch):
+    monkeypatch.setenv("GH_APP_API_TIMEOUT", "soon")
+
+    assert broker.api_timeout() == broker.DEFAULT_API_TIMEOUT_SECONDS
+
+
+def test_a_socket_timeout_surfaces_as_a_broker_error_not_a_traceback():
+    with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")):
+        with pytest.raises(broker.BrokerError, match="timed out"):
+            broker.installation_id("getvoicify", "claude-plugins", "jwt-token")
+
+
+@pytest.fixture
+def black_hole():
+    """A listener that completes the TCP handshake and then answers nothing.
+
+    This is what a captive portal or a dropped VPN looks like to the broker:
+    `connect` succeeds, so nothing short of a timeout ever ends the call.
+    """
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    held = []
+
+    def swallow():
+        try:
+            connection, _ = listener.accept()
+        except OSError:
+            return
+        held.append(connection)
+
+    thread = threading.Thread(target=swallow, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
+    finally:
+        listener.close()
+        for connection in held:
+            connection.close()
+        thread.join(timeout=5)
+
+
+def test_a_blackholed_api_ends_in_a_broker_error_rather_than_hanging(tmp_path, rsa_key, black_hole):
+    private, _ = rsa_key
+    config = _write_config(tmp_path / "config.json", private_key_path=str(private))
+
+    result = subprocess.run(
+        [sys.executable, str(BROKER_SCRIPT), "getvoicify", "claude-plugins"],
+        capture_output=True, text=True, timeout=30,
+        env=dict(os.environ, GH_APP_CONFIG=str(config),
+                 GH_APP_CACHE_DIR=str(tmp_path / "cache"),
+                 GH_APP_API_ROOT=black_hole, GH_APP_API_TIMEOUT="1"),
+    )
+
+    assert result.returncode == 1, result.stderr
+    assert result.stdout == ""
+    assert "Traceback" not in result.stderr
+    assert "timed out" in result.stderr
 
 
 def test_api_omits_the_authorization_header_when_no_jwt_is_given():

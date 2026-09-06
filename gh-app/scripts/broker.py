@@ -22,6 +22,8 @@ import urllib.request
 DEFAULT_API_ROOT = "https://api.github.com"
 USER_AGENT = "gh-app-broker"
 
+DEFAULT_API_TIMEOUT_SECONDS = 10.0
+
 DEFAULT_CONFIG_PATH = "~/.claude/github-app/config.json"
 REQUIRED_CONFIG_KEYS = ("app_id", "private_key_path", "app_slug")
 
@@ -118,11 +120,26 @@ def api_root():
     return os.environ.get("GH_APP_API_ROOT") or DEFAULT_API_ROOT
 
 
+def api_timeout():
+    """How long one API call may block: `$GH_APP_API_TIMEOUT`, else the default."""
+    raw = os.environ.get("GH_APP_API_TIMEOUT")
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_API_TIMEOUT_SECONDS
+
+
 def api(url, jwt=None, method="GET"):
     """Call the GitHub REST API and return the decoded JSON body.
 
     `jwt` is optional because a few App endpoints — the manifest conversion
     among them — are authenticated by the one-time code in the URL instead.
+
+    The timeout is not optional. A blackholed `api.github.com` — a captive
+    portal, a dropped VPN — completes the TCP handshake and then says nothing,
+    so an unbounded call leaves `git push` hanging with no output forever.
+    Bounding it turns that into a `BrokerError`, which the credential helper
+    already knows how to answer with silence.
     """
     request = urllib.request.Request(url, method=method)
     if jwt:
@@ -131,12 +148,14 @@ def api(url, jwt=None, method="GET"):
     request.add_header("X-GitHub-Api-Version", "2022-11-28")
     request.add_header("User-Agent", USER_AGENT)
     try:
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=api_timeout()) as response:
             body = response.read()
     except urllib.error.HTTPError as exc:
         raise BrokerError(f"{method} {url} failed: HTTP {exc.code}") from exc
     except urllib.error.URLError as exc:
         raise BrokerError(f"{method} {url} failed: {exc.reason}") from exc
+    except OSError as exc:
+        raise BrokerError(f"{method} {url} failed: {exc}") from exc
     try:
         return json.loads(body.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:

@@ -1,7 +1,10 @@
 import io
+import json
 import os
 import pathlib
+import socket
 import subprocess
+import threading
 
 import pytest
 
@@ -172,6 +175,55 @@ def test_helper_script_is_executable():
 
 def test_helper_script_starts_with_a_python_shebang():
     assert HELPER_SCRIPT.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n")
+
+
+@pytest.fixture
+def black_hole():
+    """A listener that completes the handshake and then answers nothing at all."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    held = []
+
+    def swallow():
+        try:
+            connection, _ = listener.accept()
+        except OSError:
+            return
+        held.append(connection)
+
+    thread = threading.Thread(target=swallow, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
+    finally:
+        listener.close()
+        for connection in held:
+            connection.close()
+        thread.join(timeout=5)
+
+
+def test_helper_script_falls_through_quietly_when_the_api_black_holes(tmp_path, black_hole):
+    config = tmp_path / "config.json"
+    key = tmp_path / "key.pem"
+    subprocess.run(["openssl", "genrsa", "-out", str(key), "2048"], check=True, capture_output=True)
+    config.write_text(json.dumps({
+        "app_id": "123456", "app_slug": "my-app", "private_key_path": str(key),
+    }), encoding="utf-8")
+
+    result = subprocess.run(
+        [str(HELPER_SCRIPT), "get"],
+        input="protocol=https\nhost=github.com\npath=owner/repo.git\n\n",
+        capture_output=True, text=True, timeout=30,
+        env=dict(os.environ, GH_APP_CONFIG=str(config),
+                 GH_APP_CACHE_DIR=str(tmp_path / "cache"),
+                 GH_APP_API_ROOT=black_hole, GH_APP_API_TIMEOUT="1"),
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "", "git must fall through, never receive half a credential"
+    assert "falling through" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
 def test_helper_script_runs_standalone_and_stays_silent_for_other_hosts(tmp_path):

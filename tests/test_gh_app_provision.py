@@ -1,5 +1,6 @@
 import html.parser
 import http.server
+import io
 import json
 import os
 import pathlib
@@ -480,3 +481,32 @@ def test_the_org_is_overridable_from_the_command_line(provision_env):
     assert returncode == 0, stderr
     assert form.action.startswith("https://github.com/organizations/acme-inc/settings/apps/new?")
     assert json.loads(config.read_text(encoding="utf-8"))["org"] == "acme-inc"
+
+
+def test_the_manifest_conversion_is_bounded_by_the_brokers_timeout(monkeypatch):
+    """provision.py owns no urlopen of its own; it must inherit the bound."""
+    seen = {}
+
+    def fake_urlopen(request, *args, **kwargs):
+        seen["timeout"] = kwargs.get("timeout", args[0] if args else None)
+        return urllib.request.addinfourl(
+            io.BytesIO(b'{"id": 1, "slug": "s", "pem": "p"}'), {}, request.full_url, 200)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    provision.exchange_code("mf_code")
+
+    assert seen["timeout"] == broker.DEFAULT_API_TIMEOUT_SECONDS
+
+
+def test_the_bot_user_lookup_is_bounded_too(monkeypatch):
+    seen = {}
+
+    def fake_urlopen(request, *args, **kwargs):
+        seen["timeout"] = kwargs.get("timeout", args[0] if args else None)
+        return urllib.request.addinfourl(
+            io.BytesIO(b'{"id": 42}'), {}, request.full_url, 200)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    provision.fetch_bot_user_id("voicify-adamu")
+
+    assert seen["timeout"] == broker.DEFAULT_API_TIMEOUT_SECONDS
