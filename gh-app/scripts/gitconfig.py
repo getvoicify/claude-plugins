@@ -12,10 +12,16 @@ below can discard the personal helper it pulls in — git treats an empty
 `credential.helper` as "forget every helper configured so far" — and `gh` is
 kept last so repos the App is not installed on still resolve through whatever
 credentials the operator already had.
+
+Every interpolated path is `shlex.quote`d because a leading `!` hands the rest
+of the line to a shell: an unquoted path with a space in it splits into two
+words, the helper never runs, and git falls silently through to the operator's
+own credentials — the one failure this file exists to prevent.
 """
 import argparse
 import os
 import pathlib
+import shlex
 import shutil
 import sys
 
@@ -65,10 +71,10 @@ def render(config, gh=None):
     slug = config["app_slug"]
     helpers = [
         "    helper =",
-        f"    helper = !{sys.executable} {HELPER_SCRIPT}",
+        f"    helper = !{shlex.quote(sys.executable)} {shlex.quote(str(HELPER_SCRIPT))}",
     ]
     if gh:
-        helpers.append(f"    helper = !{gh} auth git-credential")
+        helpers.append(f"    helper = !{shlex.quote(gh)} auth git-credential")
     lines = [
         "[include]",
         f"    path = {personal_gitconfig()}",

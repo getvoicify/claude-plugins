@@ -1,6 +1,7 @@
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import stat
 import subprocess
@@ -372,6 +373,105 @@ def test_an_ssh_remote_resolves_to_https_for_both_fetch_and_push(home, capsys):
     assert git(["-C", str(repo), "remote", "get-url", "--push", "origin"], **scoped).stdout.strip() == (
         "https://github.com/owner/repo.git"
     )
+
+
+SPACED_USERNAME = "x-access-token"
+SPACED_PASSWORD = "spaced-helper-secret-not-real"
+
+
+@pytest.fixture
+def spaced(home, monkeypatch):
+    """Interpreter, helper and gh moved under directories whose names hold a space.
+
+    Nothing in a normal checkout has a space in it, so the only way to reach
+    git's word-splitting of the helper command is to put one there on purpose.
+    """
+    receipt = home / "helper-argv.json"
+    helper_dir = home / "gt dir"
+    helper_dir.mkdir()
+    helper = helper_dir / "credential_helper.py"
+    helper.write_text(
+        "import json, sys\n"
+        "sys.stdin.read()\n"
+        f"json.dump(sys.argv, open({str(receipt)!r}, 'w'))\n"
+        "if sys.argv[1:2] == ['get']:\n"
+        f"    sys.stdout.write('username={SPACED_USERNAME}\\npassword={SPACED_PASSWORD}\\n')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(gitconfig, "HELPER_SCRIPT", helper)
+
+    interpreter = home / "py dir" / "python3"
+    interpreter.parent.mkdir()
+    interpreter.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    interpreter.chmod(0o700)
+    monkeypatch.setattr(sys, "executable", str(interpreter))
+
+    gh = home / "gh dir" / "gh"
+    gh.parent.mkdir()
+    shutil.copyfile(gh_stub(home), gh)
+    gh.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{gh.parent}{os.pathsep}{os.environ['PATH']}")
+    return helper, receipt
+
+
+@needs_git
+def test_real_git_runs_our_helper_when_its_path_contains_a_space(spaced, home, capsys):
+    _helper, receipt = spaced
+    rendered(capsys)
+
+    result = fill(gitconfig.gitconfig_path(), home)
+
+    assert result.returncode == 0, result.stderr
+    assert f"password={SPACED_PASSWORD}" in result.stdout, (
+        "an unquoted path lets git split the helper command on the space, so it "
+        "silently falls through to gh and every git operation runs as the operator"
+    )
+    assert GH_PASSWORD not in result.stdout
+    assert PERSONAL_PASSWORD not in result.stdout
+    assert receipt.exists(), "our helper never ran at all"
+
+
+@needs_git
+def test_the_helper_receives_its_whole_path_not_the_half_before_the_space(spaced, home, capsys):
+    helper, receipt = spaced
+    rendered(capsys)
+
+    fill(gitconfig.gitconfig_path(), home)
+
+    assert json.loads(receipt.read_text(encoding="utf-8")) == [str(helper), "get"]
+
+
+@needs_git
+def test_the_gh_fallback_still_runs_when_its_own_path_contains_a_space(spaced, home, monkeypatch, capsys):
+    silent = home / "gt dir" / "silent_helper.py"
+    silent.write_text("import sys\nsys.stdin.read()\n", encoding="utf-8")
+    monkeypatch.setattr(gitconfig, "HELPER_SCRIPT", silent)
+    rendered(capsys)
+
+    result = fill(gitconfig.gitconfig_path(), home)
+
+    assert f"password={GH_PASSWORD}" in result.stdout, (
+        "the gh fallback is quoted too, or a spaced install path strands git with no helper"
+    )
+    assert PERSONAL_PASSWORD not in result.stdout
+
+
+def test_a_path_with_a_space_is_shell_quoted_in_the_rendered_helper_lines(spaced, home, capsys):
+    helper, _receipt = spaced
+    text = rendered(capsys)
+
+    assert section(text, CREDENTIAL_SECTION)[:3] == [
+        "helper =",
+        f"helper = !{shlex.quote(sys.executable)} {shlex.quote(str(helper))}",
+        f"helper = !{shlex.quote(str(home / 'gh dir' / 'gh'))} auth git-credential",
+    ]
+
+
+def test_paths_without_spaces_are_left_exactly_as_they_were(home, capsys):
+    text = rendered(capsys)
+
+    assert f"helper = !{sys.executable} {HELPER_SCRIPT}" in text
+    assert "'" not in text
 
 
 def test_the_script_renders_the_same_file_when_run_standalone(home, capsys):
