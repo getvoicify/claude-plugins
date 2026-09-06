@@ -329,6 +329,76 @@ def test_read_cache_ignores_a_corrupt_entry(broker_env):
     assert broker.read_cache("getvoicify", "claude-plugins", NOW) is None
 
 
+def test_a_cache_truncated_mid_write_is_a_miss_rather_than_a_crash(broker_env):
+    broker.write_cache("getvoicify", "claude-plugins", "ghs_one", _stamp(1800))
+    path = broker.cache_path("getvoicify", "claude-plugins")
+    whole = path.read_text(encoding="utf-8")
+    path.write_text(whole[: len(whole) // 2], encoding="utf-8")
+
+    assert broker.read_cache("getvoicify", "claude-plugins", NOW) is None
+
+
+def test_a_cache_entry_whose_token_is_not_a_string_is_a_miss(broker_env):
+    broker.write_cache("getvoicify", "claude-plugins", {"half": "written"}, _stamp(1800))
+
+    assert broker.read_cache("getvoicify", "claude-plugins", NOW) is None, (
+        "anything but a token is a cold cache, not something to hand a git push"
+    )
+
+
+def test_a_corrupt_cache_is_reminted_rather_than_raising(broker_env):
+    broker_env.mkdir(parents=True, exist_ok=True)
+    broker.cache_path("getvoicify", "claude-plugins").write_text('{"token": "gh',
+                                                                 encoding="utf-8")
+    responses = [_response({"id": 42}),
+                 _response({"token": "ghs_fresh", "expires_at": _stamp(3600)})]
+
+    with mock.patch("urllib.request.urlopen", side_effect=responses):
+        token = broker.token_for_repo("getvoicify", "claude-plugins", now=NOW)
+
+    assert token == "ghs_fresh"
+
+
+CONCURRENT_TOKEN = "ghs_" + "c" * 200_000
+CONCURRENT_ROUNDS = 40
+
+
+def test_a_concurrent_reader_never_sees_a_half_written_cache(broker_env):
+    """Parallel sessions share one cache file, so a write must never be visible half done."""
+    broker.write_cache("getvoicify", "claude-plugins", CONCURRENT_TOKEN, _stamp(3600))
+    path = broker.cache_path("getvoicify", "claude-plugins")
+    done = threading.Event()
+    damage = []
+
+    def rewrite():
+        try:
+            for _ in range(CONCURRENT_ROUNDS):
+                broker.write_cache("getvoicify", "claude-plugins",
+                                   CONCURRENT_TOKEN, _stamp(3600))
+        finally:
+            done.set()
+
+    def reread():
+        while not done.is_set():
+            try:
+                entry = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                damage.append(f"unreadable cache: {exc!r}")
+                return
+            if entry.get("token") != CONCURRENT_TOKEN:
+                damage.append("a reader saw a truncated token")
+                return
+
+    workers = [threading.Thread(target=rewrite)] + [
+        threading.Thread(target=reread) for _ in range(3)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=60)
+
+    assert damage == []
+
+
 def test_cli_prints_the_token_and_exits_zero(monkeypatch, capsys):
     monkeypatch.setattr(broker, "token_for_repo", lambda owner, repo: "ghs_secret")
 

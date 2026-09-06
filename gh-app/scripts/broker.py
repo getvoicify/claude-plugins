@@ -246,12 +246,21 @@ def write_cache(owner, repo, token, expires_at):
 
 
 def read_cache(owner, repo, now):
-    """The cached token for `owner/repo` if it outlives the freshness margin."""
+    """The cached token for `owner/repo` if it outlives the freshness margin.
+
+    Every way the file can disappoint — missing, unreadable, unparseable,
+    half-written by a session running in parallel, or parseable but not shaped
+    like an entry — is a cold cache and nothing worse. Raising here would turn
+    a stale byte on disk into a failed `git push`, and returning whatever the
+    file happened to hold would hand that byte to a credential helper.
+    """
     try:
         entry = json.loads(cache_path(owner, repo).read_text(encoding="utf-8"))
         expires_at = parse_expires_at(entry["expires_at"])
         token = entry["token"]
     except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if not isinstance(token, str) or not token:
         return None
     if expires_at - int(now) <= CACHE_MIN_REMAINING_SECONDS:
         return None
