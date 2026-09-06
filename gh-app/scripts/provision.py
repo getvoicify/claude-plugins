@@ -7,10 +7,10 @@ loopback port, and trades the returned code for the App's id, slug, and private
 key.
 
 Of the credentials GitHub hands back, only the private key is kept. The webhook
-secret and the OAuth client secret are deliberately discarded: the App's webhook
-is created inactive and nothing here performs the user-to-server OAuth dance, so
-storing either would be liability without use. Both can be regenerated from the
-App's settings page if a later slice ever needs them.
+secret and the OAuth client secret are deliberately discarded: the App is
+registered with no webhook at all and nothing here performs the user-to-server
+OAuth dance, so storing either would be liability without use. Both can be
+regenerated from the App's settings page if a later slice ever needs them.
 """
 import argparse
 import datetime
@@ -52,7 +52,6 @@ def manifest(port):
         "url": APP_URL,
         "public": False,
         "default_events": [],
-        "hook_attributes": {"active": False},
         "redirect_url": f"http://{LOOPBACK_HOST}:{port}{CALLBACK_PATH}",
         "default_permissions": {
             "contents": "write",

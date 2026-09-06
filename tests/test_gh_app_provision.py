@@ -207,8 +207,32 @@ def test_the_manifest_keeps_the_app_private_and_silent():
 
     assert payload["public"] is False
     assert payload["default_events"] == []
-    assert payload["hook_attributes"] == {"active": False}
+    assert "hook_attributes" not in payload
     assert payload["name"] == "Voicify Adamu"
+
+
+def test_the_manifest_omits_hook_attributes_so_github_accepts_it():
+    # A hook_attributes object carrying no url of its own makes GitHub reject the
+    # whole manifest with `Error "url" wasn't supplied` — a message that names the
+    # nested key bare, so it reads as though the top-level url were missing. The
+    # App has no webhook, so the object should not be there at all.
+    assert "hook_attributes" not in provision.manifest(41234)
+
+
+def test_the_manifest_carries_the_top_level_url_github_requires():
+    assert provision.manifest(41234)["url"] == "https://github.com/getvoicify/claude-plugins"
+
+
+def test_no_manifest_sub_object_is_present_without_the_keys_github_requires():
+    """Sub-objects GitHub validates must either carry their own keys or be absent."""
+    required_keys = {"hook_attributes": ("url",)}
+    payload = provision.manifest(41234)
+
+    for name, keys in required_keys.items():
+        sub_object = payload.get(name)
+        if sub_object is None:
+            continue
+        assert all(sub_object.get(key) for key in keys), f"{name} is missing one of {keys}"
 
 
 def test_the_manifest_redirects_back_to_the_port_we_bound():
@@ -324,6 +348,16 @@ def test_no_secret_is_ever_printed(registered):
     assert CLIENT_SECRET not in stdout
     assert "PRIVATE KEY" not in stdout
     assert "c3R1Yi1rZXktbm90LXJlYWw=" not in stdout
+
+
+def test_the_webhook_secret_is_never_persisted_or_printed(registered):
+    """No webhook means the secret GitHub returns has no business reaching disk."""
+    config, stdout, _calls = registered
+    on_disk = "".join(path.read_text(encoding="utf-8")
+                      for path in config.parent.rglob("*") if path.is_file())
+
+    assert WEBHOOK_SECRET not in stdout
+    assert WEBHOOK_SECRET not in on_disk
 
 
 def test_no_secret_beyond_the_private_key_is_kept_on_disk(registered):
