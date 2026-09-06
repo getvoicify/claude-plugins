@@ -481,10 +481,23 @@ def test_a_secret_never_reaches_the_audit_log(home, repo, capsys, command, secre
     assert "redacted" in recorded
 
 
-def test_redaction_keeps_enough_of_the_command_to_audit_it(home, repo, capsys):
-    run(capsys, payload("gh api /user --field token=sneakyvalue123", cwd=repo))
+@pytest.mark.parametrize("command, recorded", [
+    ("gh api /user --field token=sneakyvalue123",
+     "gh api /user --field token=<redacted>"),
+    ("gh api /user --field password=hunter2correct",
+     "gh api /user --field password=<redacted>"),
+    ("git push https://ghs_liveinstallationtoken123@github.com/o/r.git main",
+     "git push https://<redacted>@github.com/o/r.git main"),
+    ("gh auth login --with-token github_pat_11ABCDEFG0notarealsecret",
+     "gh auth login --with-token <redacted>"),
+])
+def test_redaction_keeps_enough_of_the_command_to_audit_it(
+        home, repo, capsys, command, recorded):
+    run(capsys, payload(command, cwd=repo))
 
-    assert last_audit(home)["command_redacted"].startswith("gh api /user --field token=")
+    assert last_audit(home)["command_redacted"] == recorded, (
+        "the audit entry has to blank the secret and keep everything around it"
+    )
 
 
 def test_a_log_it_cannot_write_never_breaks_bash(home, repo, capsys, monkeypatch):
