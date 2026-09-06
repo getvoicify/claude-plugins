@@ -67,6 +67,26 @@ INLINE_CREDENTIALS = re.compile(r"https://[^/\s@]+@github\.com", re.IGNORECASE)
 
 SSH_GITHUB_URL = re.compile(r"^(?:git@github\.com:|ssh://git@github\.com/)", re.IGNORECASE)
 
+CREDENTIAL_KEY = re.compile(r"^credential\.(?:.+\.)?helper$", re.IGNORECASE)
+
+CONFIG_READS = ("--get", "--get-all", "--get-regexp", "--get-urlmatch",
+                "--get-color", "--get-colorbool", "--list", "-l")
+
+ENV_BYPASSES = (
+    ("GIT_CONFIG_COUNT=",
+     "blocked: GIT_CONFIG_COUNT= with GIT_CONFIG_KEY_*/GIT_CONFIG_VALUE_* injects config "
+     "straight into git, and that outranks every config file — the same defeat as "
+     "-c credential.helper=, spelled as an environment variable. Drop the assignment and "
+     "let the GitHub App credential helper answer."),
+    ("GIT_CONFIG_SYSTEM=",
+     "blocked: GIT_CONFIG_SYSTEM= repoints git at a system config you control, which can "
+     "reintroduce a personal credential helper underneath the Claude gitconfig. Drop the "
+     "assignment."),
+    ("GIT_ASKPASS=",
+     "blocked: GIT_ASKPASS= feeds git a password of its own, which authenticates as whoever "
+     "owns that secret rather than as the GitHub App. Drop the assignment."),
+)
+
 DEFAULT_AUDIT_LOG = "~/.claude/github-app/audit.log"
 AUDIT_DIR_MODE = 0o700
 AUDIT_FILE_MODE = 0o600
@@ -267,6 +287,18 @@ def ssh_remote_rewrite(tokens):
     return False
 
 
+def credential_helper_write(tokens):
+    """Whether the command writes a credential helper into a git config file."""
+    for segment in segments(tokens):
+        if head(segment) != "git" or "config" not in segment:
+            continue
+        if any(word in CONFIG_READS for word in segment):
+            continue
+        if any(CREDENTIAL_KEY.match(word) for word in segment):
+            return True
+    return False
+
+
 def foreign_gitconfig(tokens):
     """The `GIT_CONFIG_GLOBAL` value the command sets, if it is not ours."""
     ours = str(gitconfig.gitconfig_path())
@@ -298,6 +330,16 @@ def blocked_reason(command, tokens):
         return ("blocked: git remote set-url to an SSH GitHub URL undoes the insteadOf "
                 "rewrite that keeps git on the App. Set the remote to "
                 "https://github.com/<owner>/<repo>.git instead.")
+    for prefix, reason in ENV_BYPASSES:
+        if any(token.startswith(prefix) for token in tokens):
+            return reason
+    if credential_helper_write(tokens):
+        return ("blocked: git config writes credential.helper into a config file, and with "
+                f"GIT_CONFIG_GLOBAL set that file is the Claude gitconfig at "
+                f"{gitconfig.gitconfig_path()} — so a personal helper would replace the "
+                "GitHub App's there and outlive this session. Nothing needs setting: the App "
+                "helper is already rendered into that file. To change your own git, unset "
+                "GIT_CONFIG_GLOBAL in your own shell and run it there.")
     foreign = foreign_gitconfig(tokens)
     if foreign is not None:
         return (f"blocked: GIT_CONFIG_GLOBAL={foreign} points away from the Claude "

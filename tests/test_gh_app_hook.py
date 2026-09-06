@@ -10,6 +10,7 @@ import sys
 import pytest
 
 import broker
+import gitconfig
 import hook
 
 HOOK_SCRIPT = pathlib.Path(hook.__file__)
@@ -134,6 +135,16 @@ BLOCKED = [
     ("git remote set-url origin ssh://git@github.com/o/r.git", "set-url"),
     ("GIT_CONFIG_GLOBAL=/tmp/elsewhere git push origin main", "GIT_CONFIG_GLOBAL"),
     ("export GIT_CONFIG_GLOBAL=/tmp/elsewhere; git push origin main", "GIT_CONFIG_GLOBAL"),
+    ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper "
+     "GIT_CONFIG_VALUE_0='!gh auth git-credential' git push", "GIT_CONFIG_COUNT"),
+    ("export GIT_CONFIG_COUNT=1; git push origin main", "GIT_CONFIG_COUNT"),
+    ("GIT_CONFIG_SYSTEM=/tmp/elsewhere git push origin main", "GIT_CONFIG_SYSTEM"),
+    ("GIT_ASKPASS=/tmp/ask git push origin main", "GIT_ASKPASS"),
+    ("git config --global credential.helper store", "credential.helper"),
+    ("git config credential.helper '!gh auth git-credential'", "credential.helper"),
+    ("git config --global --unset credential.helper", "credential.helper"),
+    ("git config --global credential.https://github.com.helper osxkeychain",
+     "credential.helper"),
 ]
 
 
@@ -153,6 +164,10 @@ def test_a_deliberate_bypass_is_blocked_with_a_reason(home, repo, capsys, comman
     f"git remote set-url origin https://github.com/{OWNER}/{REPO}.git",
     "git log --oneline -- vendor/github.com/o/r",
     "git status",
+    "git config --global user.name bot",
+    "git config --global --get credential.helper",
+    "git config --get-regexp credential",
+    'git commit -m "document GIT_CONFIG_COUNT and GIT_ASKPASS"',
 ])
 def test_a_near_miss_is_not_a_bypass(home, repo, capsys, command):
     returncode, _stdout, stderr = run(capsys, payload(command, cwd=repo))
@@ -742,3 +757,12 @@ def test_a_plainly_harmless_command_is_still_none_of_our_business(
     passes(capsys, payload(command, cwd=repo))
 
     assert audit_lines(home) == []
+
+
+def test_writing_a_credential_helper_says_what_to_do_instead(home, repo, capsys):
+    returncode, _stdout, stderr = run(
+        capsys, payload("git config --global credential.helper store", cwd=repo))
+
+    assert returncode == 2
+    assert "GIT_CONFIG_GLOBAL" in stderr, "the operator needs to know which file this writes"
+    assert str(gitconfig.gitconfig_path()) in stderr
