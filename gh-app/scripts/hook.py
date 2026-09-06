@@ -56,9 +56,6 @@ NO_GIT_INSIDE = frozenset({
     "readlink", "realpath", "rg", "rm", "rmdir", "sed", "sleep", "sort",
     "stat", "tail", "tee", "test", "touch", "tr", "true", "uniq", "wc",
     "which", "whoami",
-    # gh is here because gh gets the token instead: it drives git through its
-    # own credential helper, so the gitconfig is not what keeps it on the App.
-    "gh",
 })
 
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
@@ -259,6 +256,12 @@ def may_run_git(command):
     all shell out to git, so only a program known to hold no git inside it
     escapes the `GIT_CONFIG_GLOBAL` self-heal. Guessing wrong here costs one
     harmless env var; guessing the other way costs the App's identity.
+
+    gh is emphatically not on that list. `gh pr checkout`, `gh repo clone` and
+    `gh pr merge` all run git themselves, and the token alone does not settle
+    who a commit is from — without the config path the identity comes off the
+    operator's own `~/.gitconfig`. The variable is only a path to a file, so
+    handing it to gh costs nothing and closes that.
     """
     for segment in command_segments(command):
         program = head(segment)

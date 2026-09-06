@@ -661,12 +661,44 @@ def test_a_command_needing_both_fixes_gets_the_gitconfig_first(home, repo, capsy
     assert command.endswith("git fetch && gh pr create")
 
 
-def test_a_command_touching_only_gh_is_not_given_a_gitconfig(home, repo, capsys, monkeypatch):
+def test_a_command_touching_only_gh_is_given_the_gitconfig_too(home, repo, capsys, monkeypatch):
     monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
 
     command = rewritten(capsys, payload("gh pr create", cwd=repo))
 
-    assert "GIT_CONFIG_GLOBAL" not in command
+    assert command.startswith(f"export GIT_CONFIG_GLOBAL={os.environ['GH_APP_GITCONFIG']}; "), (
+        "gh drives git of its own, so it needs the config path as much as git does"
+    )
+
+
+@needs_git
+def test_a_commit_gh_makes_of_its_own_carries_the_bot_identity(
+        home, repo, capsys, monkeypatch):
+    pathlib.Path(os.environ["GH_APP_GITCONFIG"]).write_text(
+        "[user]\n\tname = the-app[bot]\n"
+        f"\temail = {BOT_USER_ID}+the-app[bot]@users.noreply.github.com\n",
+        encoding="utf-8")
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    stub_broker(home, monkeypatch)
+    binaries = home / "stub-bin"
+    binaries.mkdir(exist_ok=True)
+    executable = binaries / "gh"
+    executable.write_text(
+        "#!/bin/sh\n"
+        f'exec "{GIT}" -C "{repo}" commit --allow-empty -q -m "merged by gh"\n',
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    command = rewritten(capsys, payload("gh pr merge --squash", cwd=repo))
+
+    result = in_a_real_shell(command, repo, binaries)
+
+    assert result.returncode == 0, result.stderr
+    author = git(["-C", str(repo), "log", "-1", "--format=%an <%ae>"]).stdout.strip()
+    assert author == f"the-app[bot] <{BOT_USER_ID}+the-app[bot]@users.noreply.github.com>", (
+        "gh runs git itself for pr checkout, repo clone and pr merge; without the "
+        "config path those commits carry the operator's personal identity"
+    )
 
 
 @needs_git
