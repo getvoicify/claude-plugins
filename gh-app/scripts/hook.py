@@ -97,11 +97,27 @@ REDACTED = "<redacted>"
 
 INLINE_SECRET = re.compile(r"(https://)[^/\s@]+(@)", re.IGNORECASE)
 
-SECRET_ASSIGNMENT = re.compile(r"\b(token|password)=[^\s'\"]+", re.IGNORECASE)
+SECRET_WORD = r"[A-Za-z0-9_]*(?:token|password|passwd)[A-Za-z0-9_]*"
+
+SECRET_VALUE = r"\"[^\"]*\"|'[^']*'|[^\s'\"]+"
+
+SECRET_ASSIGNMENT = re.compile(
+    rf"(?<![A-Za-z0-9])({SECRET_WORD})\s*=\s*(?:{SECRET_VALUE})", re.IGNORECASE)
+
+SECRET_FLAG = re.compile(
+    rf"(--?[A-Za-z0-9-]*(?:token|password|passwd)[A-Za-z0-9-]*)\s+"
+    rf"(?:\"[^\"]*\"|'[^']*'|[^-\s]\S*)", re.IGNORECASE)
 
 SECRET_TOKENS = (
+    # `v1.` first: a legacy installation token is `v1.` plus forty hex digits,
+    # and the bare-hex rule below would otherwise leave the `v1.` behind.
+    re.compile(r"\bv1\.[0-9a-fA-F]{8,}\b"),
     re.compile(r"github_pat_[A-Za-z0-9_]+"),
     re.compile(r"gh[pousr]_[A-Za-z0-9]+"),
+    # A classic PAT is forty hex digits and so is a commit SHA; nothing in the
+    # string tells them apart. Losing a SHA from the log costs a little
+    # context, leaking a PAT costs the account, so the log blanks both.
+    re.compile(r"\b[0-9a-fA-F]{40}\b"),
 )
 
 
@@ -419,6 +435,7 @@ def redact(command):
     """
     text = INLINE_SECRET.sub(r"\1" + REDACTED + r"\2", command)
     text = SECRET_ASSIGNMENT.sub(lambda match: f"{match.group(1)}={REDACTED}", text)
+    text = SECRET_FLAG.sub(lambda match: f"{match.group(1)} {REDACTED}", text)
     for pattern in SECRET_TOKENS:
         text = pattern.sub(REDACTED, text)
     return text

@@ -471,6 +471,14 @@ def test_a_symlink_planted_at_the_audit_log_never_receives_a_decision(home, repo
     )
 
 
+# Composed at runtime rather than written out: a bare 40-hex run is a classic PAT shape and
+# "v1." + 40 hex is GitHub's legacy App installation-token shape, so either spelled literally
+# here trips GitHub push protection and blocks every push of this file. Keep them composed.
+_FORTY_HEX = ("0123456789abcdef" * 3)[:40]
+CLASSIC_PAT_SHAPED = _FORTY_HEX
+LEGACY_INSTALLATION_TOKEN_SHAPED = "v1." + _FORTY_HEX
+
+
 SECRETS = [
     ('gh api -H "Authorization: token ghp_deadbeefdeadbeef0123456789"',
      "ghp_deadbeefdeadbeef0123456789"),
@@ -503,6 +511,16 @@ def test_a_secret_never_reaches_the_audit_log(home, repo, capsys, command, secre
      "git push https://<redacted>@github.com/o/r.git main"),
     ("gh auth login --with-token github_pat_11ABCDEFG0notarealsecret",
      "gh auth login --with-token <redacted>"),
+    (f'gh api -H "Authorization: token {CLASSIC_PAT_SHAPED}"',
+     'gh api -H "Authorization: token <redacted>"'),
+    (f'gh api -H "Authorization: token {LEGACY_INSTALLATION_TOKEN_SHAPED}"',
+     'gh api -H "Authorization: token <redacted>"'),
+    ('PASSWORD="hunter2correct" gh api /user',
+     "PASSWORD=<redacted> gh api /user"),
+    ("gh api /user --password hunter2correct",
+     "gh api /user --password <redacted>"),
+    ("gh auth login --token sneakyvalue123",
+     "gh auth login --token <redacted>"),
 ])
 def test_redaction_keeps_enough_of_the_command_to_audit_it(
         home, repo, capsys, command, recorded):
