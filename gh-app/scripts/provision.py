@@ -216,13 +216,7 @@ def private_key_path(slug):
 
 def write_private(path, text):
     """Write `text` to `path`, readable only by the owning user."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, SECRET_DIR_MODE)
-    handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, SECRET_FILE_MODE)
-    with os.fdopen(handle, "w", encoding="utf-8") as stream:
-        stream.write(text)
-    os.chmod(path, SECRET_FILE_MODE)
-    return path
+    return broker.write_secret(path, text, SECRET_FILE_MODE, SECRET_DIR_MODE)
 
 
 def provision(code, org):

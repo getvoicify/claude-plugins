@@ -207,16 +207,42 @@ def parse_expires_at(text):
     return int(moment.replace(tzinfo=datetime.timezone.utc).timestamp())
 
 
+def write_secret(path, text, file_mode, dir_mode):
+    """Write `text` to `path` so nothing but the owning user ever sees it.
+
+    Three things have to hold at once, and the obvious spelling — open the
+    destination, write, `chmod` afterwards — holds none of them.
+
+    `O_NOFOLLOW` on a fresh temp file, plus `os.replace` rather than a write
+    through the destination, means a symlink planted where the secret lands
+    cannot redirect it into a file somebody else can read. `os.fchmod` before
+    the first byte means a destination that already existed world-readable
+    never holds the secret, not even for the length of the write. And the
+    rename is atomic, so a concurrent reader — parallel sessions share this
+    cache — sees either the whole old file or the whole new one, never a
+    half-written one.
+    """
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, dir_mode)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    handle = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, file_mode)
+    try:
+        os.fchmod(handle, file_mode)
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(text)
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+    return path
+
+
 def write_cache(owner, repo, token, expires_at):
     """Cache `token` for `owner/repo`, readable only by the owning user."""
-    path = cache_path(owner, repo)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, CACHE_DIR_MODE)
-    handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, CACHE_FILE_MODE)
-    with os.fdopen(handle, "w", encoding="utf-8") as stream:
-        json.dump({"token": token, "expires_at": expires_at}, stream)
-    os.chmod(path, CACHE_FILE_MODE)
-    return path
+    return write_secret(cache_path(owner, repo),
+                        json.dumps({"token": token, "expires_at": expires_at}),
+                        CACHE_FILE_MODE, CACHE_DIR_MODE)
 
 
 def read_cache(owner, repo, now):

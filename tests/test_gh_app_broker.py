@@ -256,6 +256,36 @@ def test_write_cache_never_leaves_the_token_group_or_world_readable(broker_env):
     assert not mode & (stat.S_IRWXG | stat.S_IRWXO)
 
 
+def test_a_symlink_planted_at_the_cache_path_never_receives_the_token(broker_env, tmp_path):
+    target = tmp_path / "planted.json"
+    target.write_text("", encoding="utf-8")
+    broker_env.mkdir(parents=True, exist_ok=True)
+    broker.cache_path("getvoicify", "claude-plugins").symlink_to(target)
+
+    broker.write_cache("getvoicify", "claude-plugins", "ghs_LEAKED", _stamp(3600))
+
+    assert "ghs_LEAKED" not in target.read_text(encoding="utf-8"), (
+        "a symlink planted at the cache path must not redirect the token"
+    )
+    assert broker.read_cache("getvoicify", "claude-plugins", NOW) == "ghs_LEAKED"
+
+
+def test_a_world_readable_cache_file_never_holds_the_token(broker_env):
+    path = broker.cache_path("getvoicify", "claude-plugins")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{}\n", encoding="utf-8")
+    path.chmod(0o644)
+
+    with path.open("rb") as world_readable:
+        broker.write_cache("getvoicify", "claude-plugins", "ghs_LEAKED", _stamp(3600))
+        left_behind = world_readable.read().decode("utf-8")
+
+    assert "ghs_LEAKED" not in left_behind, (
+        "the token must never land in the file everyone could already read"
+    )
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
 def test_cached_token_with_thirty_minutes_left_is_reused_without_http(broker_env):
     broker.write_cache("getvoicify", "claude-plugins", "ghs_cached", _stamp(1800))
 

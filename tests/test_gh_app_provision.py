@@ -309,6 +309,40 @@ def mode_of(path):
     return stat.S_IMODE(path.stat().st_mode)
 
 
+def test_a_symlink_planted_at_the_private_key_path_never_receives_the_key(tmp_path):
+    target = tmp_path / "planted.pem"
+    target.write_text("", encoding="utf-8")
+    home = tmp_path / "app-home"
+    home.mkdir()
+    path = home / f"{APP_SLUG}.private-key.pem"
+    path.symlink_to(target)
+
+    provision.write_private(path, PEM)
+
+    assert PEM not in target.read_text(encoding="utf-8"), (
+        "a symlink planted at the key path must not redirect the private key"
+    )
+    assert path.read_text(encoding="utf-8") == PEM
+    assert mode_of(path) == 0o600
+
+
+def test_a_world_readable_config_never_holds_the_secret(tmp_path):
+    home = tmp_path / "app-home"
+    home.mkdir()
+    path = home / "config.json"
+    path.write_text("{}\n", encoding="utf-8")
+    path.chmod(0o644)
+
+    with path.open("rb") as world_readable:
+        provision.write_private(path, PEM)
+        left_behind = world_readable.read().decode("utf-8")
+
+    assert PEM not in left_behind, (
+        "the secret must never land in the file everyone could already read"
+    )
+    assert mode_of(path) == 0o600
+
+
 def test_the_config_and_private_key_are_readable_only_by_their_owner(registered):
     config, _stdout, _calls = registered
     key = pathlib.Path(json.loads(config.read_text(encoding="utf-8"))["private_key_path"])

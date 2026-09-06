@@ -430,7 +430,16 @@ def audit_log_path():
 
 
 def audit(action, reason, command, cwd, target):
-    """Append one decision to the audit log, never at the cost of the command."""
+    """Append one decision to the audit log, never at the cost of the command.
+
+    The log is append-only, so it cannot get the write-and-rename treatment
+    `broker.write_secret` gives the files it replaces wholesale. It gets the
+    other two halves: `O_NOFOLLOW` so a symlink planted at the log path cannot
+    redirect the trail into a file somebody else can read, and `os.fchmod`
+    before the first byte so a log that already existed world-readable never
+    holds a line of it. A refused open is still just a missing log line — the
+    command it describes runs either way.
+    """
     entry = {
         "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "cwd": cwd,
@@ -443,10 +452,11 @@ def audit(action, reason, command, cwd, target):
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(path.parent, AUDIT_DIR_MODE)
-        handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, AUDIT_FILE_MODE)
+        handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+                         AUDIT_FILE_MODE)
+        os.fchmod(handle, AUDIT_FILE_MODE)
         with os.fdopen(handle, "a", encoding="utf-8") as stream:
             stream.write(json.dumps(entry) + "\n")
-        os.chmod(path, AUDIT_FILE_MODE)
     except OSError:
         pass
     return entry

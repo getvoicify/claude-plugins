@@ -458,6 +458,19 @@ def test_the_audit_log_is_readable_only_by_its_owner(home, repo, capsys):
     assert not stat.S_IMODE(path.stat().st_mode) & (stat.S_IRWXG | stat.S_IRWXO)
 
 
+def test_a_symlink_planted_at_the_audit_log_never_receives_a_decision(home, repo, capsys):
+    target = home / "planted.log"
+    target.write_text("", encoding="utf-8")
+    pathlib.Path(os.environ["GH_APP_AUDIT_LOG"]).symlink_to(target)
+
+    command = rewritten(capsys, payload("gh pr create", cwd=repo))
+
+    assert command.endswith("gh pr create"), "a refused log must never break the command"
+    assert target.read_text(encoding="utf-8") == "", (
+        "a symlink planted at the log path must not redirect the audit trail"
+    )
+
+
 SECRETS = [
     ('gh api -H "Authorization: token ghp_deadbeefdeadbeef0123456789"',
      "ghp_deadbeefdeadbeef0123456789"),
