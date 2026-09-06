@@ -41,6 +41,22 @@ SEPARATORS = (";", "&&", "||", "|", "&", "(", ")", "{", "}", "\n")
 
 WRAPPERS = ("env", "sudo", "command", "exec", "nohup", "time", "builtin")
 
+SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "ash")
+
+NESTING_LIMIT = 4
+
+NO_GIT_INSIDE = frozenset({
+    "awk", "basename", "cat", "cd", "chmod", "cp", "cut", "date", "diff",
+    "dirname", "du", "echo", "false", "fgrep", "find", "grep", "head", "jq",
+    "kill", "less", "ln", "ls", "mkdir", "more", "mv", "printf", "ps", "pwd",
+    "readlink", "realpath", "rg", "rm", "rmdir", "sed", "sleep", "sort",
+    "stat", "tail", "tee", "test", "touch", "tr", "true", "uniq", "wc",
+    "which", "whoami",
+    # gh is here because gh gets the token instead: it drives git through its
+    # own credential helper, so the gitconfig is not what keeps it on the App.
+    "gh",
+})
+
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 CREDENTIAL_OVERRIDE = re.compile(r"^credential\.(?:.+\.)?helper=", re.IGNORECASE)
@@ -89,17 +105,23 @@ def segments(tokens):
     return [segment for segment in found if segment]
 
 
-def head(segment):
-    """The program a segment runs, past its env assignments and wrappers."""
+def head_index(segment):
+    """Where the program sits in a segment, past its env assignments and wrappers."""
     seen_wrapper = False
-    for word in segment:
+    for index, word in enumerate(segment):
         if ASSIGNMENT.match(word) or word in WRAPPERS:
             seen_wrapper = seen_wrapper or word in WRAPPERS
             continue
         if seen_wrapper and word.startswith("-"):
             continue
-        return os.path.basename(word)
+        return index
     return None
+
+
+def head(segment):
+    """The program a segment runs, past its env assignments and wrappers."""
+    index = head_index(segment)
+    return None if index is None else os.path.basename(segment[index])
 
 
 def command_segments(command):
@@ -118,9 +140,89 @@ def command_segments(command):
     return found
 
 
-def invokes(command, program):
-    """Whether any command in `command` runs `program`."""
-    return any(head(segment) == program for segment in command_segments(command))
+def substitutions(command):
+    """Every command substitution body in `command`: `$(...)` and backticks.
+
+    Hand-scanned rather than matched with a regex because `$(...)` nests, and a
+    body that swallows too little is exactly the blindness this closes.
+    """
+    found = []
+    index = 0
+    while index < len(command):
+        if command[index] == "`":
+            end = command.find("`", index + 1)
+            if end < 0:
+                break
+            found.append(command[index + 1:end])
+            index = end + 1
+        elif command.startswith("$(", index):
+            depth = 1
+            cursor = index + 2
+            while cursor < len(command) and depth:
+                depth += {"(": 1, ")": -1}.get(command[cursor], 0)
+                cursor += 1
+            if depth:
+                break
+            found.append(command[index + 2:cursor - 1])
+            index = cursor
+        else:
+            index += 1
+    return found
+
+
+def shell_body(segment, start):
+    """The script a `sh -c <script>` segment runs, or None if it runs none."""
+    for index in range(start, len(segment) - 1):
+        word = segment[index]
+        if word.startswith("-") and not word.startswith("--") and word.endswith("c"):
+            return segment[index + 1]
+    return None
+
+
+def nested_commands(command):
+    """Every command string `command` hands to a shell of its own to run.
+
+    Without this a wrapper is a blind spot: `bash -c "git push"` shows shlex a
+    single `bash` invocation with an opaque argument, and the whole hook — the
+    token, the gitconfig, the audit line — falls silently through.
+    """
+    found = substitutions(command)
+    for segment in command_segments(command):
+        index = head_index(segment)
+        if index is None:
+            continue
+        program = os.path.basename(segment[index])
+        if program in SHELLS:
+            body = shell_body(segment, index + 1)
+            if body is not None:
+                found.append(body)
+        elif program == "eval":
+            found.append(" ".join(segment[index + 1:]))
+    return found
+
+
+def invokes(command, program, depth=NESTING_LIMIT):
+    """Whether any command in `command` runs `program`, through wrappers included."""
+    if any(head(segment) == program for segment in command_segments(command)):
+        return True
+    if depth <= 0:
+        return False
+    return any(invokes(nested, program, depth - 1) for nested in nested_commands(command))
+
+
+def may_run_git(command):
+    """Whether `command` could reach git — which anything unrecognised could.
+
+    The safe list is the whole point: a wrapper, a script or a task runner can
+    all shell out to git, so only a program known to hold no git inside it
+    escapes the `GIT_CONFIG_GLOBAL` self-heal. Guessing wrong here costs one
+    harmless env var; guessing the other way costs the App's identity.
+    """
+    for segment in command_segments(command):
+        program = head(segment)
+        if program is not None and program not in NO_GIT_INSIDE:
+            return True
+    return False
 
 
 def credential_override(tokens):
@@ -279,7 +381,7 @@ def gitconfig_export(command):
     `GIT_CONFIG_GLOBAL`, and without it git falls back to the operator's own
     `~/.gitconfig` — personal helper, personal commit identity and all.
     """
-    if not invokes(command, "git") or "GIT_CONFIG_GLOBAL" in os.environ:
+    if "GIT_CONFIG_GLOBAL" in os.environ or not may_run_git(command):
         return ""
     rendered = gitconfig.gitconfig_path()
     if not rendered.exists():
@@ -296,7 +398,9 @@ def decide(data):
     """
     command = (data.get("tool_input") or {}).get("command") or ""
     tokens = tokenize(command)
-    if not (invokes(command, "git") or invokes(command, "gh")):
+    prefix = gitconfig_export(command)
+    runs_gh = invokes(command, "gh")
+    if not (prefix or runs_gh or invokes(command, "git")):
         return "ignore", command, "no git or gh in the command", None
 
     target = repo_for_cwd(data.get("cwd"))
@@ -305,9 +409,8 @@ def decide(data):
     if blocked:
         return "block", command, blocked, target
 
-    prefix = gitconfig_export(command)
     reasons = ["git keeps the App gitconfig"] if prefix else []
-    if invokes(command, "gh") and "GH_TOKEN" not in command:
+    if runs_gh and "GH_TOKEN" not in command:
         if target is None:
             reasons.append("no GitHub origin here: gh keeps the operator's credentials")
         else:

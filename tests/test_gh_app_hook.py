@@ -600,3 +600,112 @@ def test_bash_commands_that_are_none_of_our_business_are_not_logged(home, repo, 
     assert audit_lines(home) == [], (
         "the log is about git and gh identity, not a transcript of every Bash call"
     )
+
+
+def stub_git(home):
+    """A `git` on PATH that records the GIT_CONFIG_GLOBAL it was handed."""
+    observed = home / "git-config-seen.txt"
+    binaries = home / "stub-bin"
+    binaries.mkdir(exist_ok=True)
+    executable = binaries / "git"
+    executable.write_text(
+        "#!/bin/sh\n"
+        f'printf %s "${{GIT_CONFIG_GLOBAL-<unset>}}" > "{observed}"\n',
+        encoding="utf-8",
+    )
+    executable.chmod(0o700)
+    return binaries, observed
+
+
+WRAPPED = [
+    'bash -c "git push"',
+    "sh -c 'gh pr create'",
+    'eval "git push"',
+    "`git push`",
+    "xargs git push",
+    "./deploy.sh",
+    "npm run deploy",
+    "make push",
+]
+
+
+@pytest.mark.parametrize("command", WRAPPED)
+def test_a_command_that_may_reach_git_gets_the_gitconfig_back(
+        home, repo, capsys, monkeypatch, command):
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+
+    rewrite = rewritten(capsys, payload(command, cwd=repo))
+
+    assert rewrite.startswith(f"export GIT_CONFIG_GLOBAL={os.environ['GH_APP_GITCONFIG']}; ")
+    assert rewrite.endswith(command)
+
+
+@needs_git
+def test_a_shell_wrapper_really_reaches_git_with_our_config(home, repo, capsys, monkeypatch):
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    binaries, observed = stub_git(home)
+    command = rewritten(capsys, payload('sh -c "git push origin main"', cwd=repo))
+
+    result = in_a_real_shell(command, repo, binaries)
+
+    assert result.returncode == 0, result.stderr
+    assert observed.read_text(encoding="utf-8") == os.environ["GH_APP_GITCONFIG"]
+
+
+@pytest.mark.parametrize("command", [
+    'bash -c "gh pr create"',
+    "sh -c 'gh pr create'",
+    'eval "gh pr create"',
+    "`gh pr create`",
+])
+def test_gh_reached_through_a_wrapper_still_carries_the_app_token(
+        home, repo, capsys, command):
+    assert 'export GH_TOKEN="$(' in rewritten(capsys, payload(command, cwd=repo))
+
+
+def test_a_wrapped_gh_really_receives_the_token_in_a_real_shell(
+        home, repo, capsys, monkeypatch):
+    stub_broker(home, monkeypatch)
+    binaries, observed = stub_gh(home)
+    command = rewritten(capsys, payload("sh -c 'gh pr create'", cwd=repo))
+
+    result = in_a_real_shell(command, repo, binaries)
+
+    assert result.returncode == 0, result.stderr
+    assert observed.read_text(encoding="utf-8") == SENTINEL
+
+
+@pytest.mark.parametrize("command", ["npm run deploy", "./deploy.sh", "make push"])
+def test_an_unrecognised_command_is_not_handed_the_token(
+        home, repo, capsys, monkeypatch, command):
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+
+    rewrite = rewritten(capsys, payload(command, cwd=repo))
+
+    assert "GH_TOKEN" not in rewrite, (
+        "the token is only for gh; exporting it into arbitrary programs is needless exposure"
+    )
+
+
+@pytest.mark.parametrize("command", ["npm run deploy", "./deploy.sh", "make push"])
+def test_an_unrecognised_command_is_never_blocked(home, repo, capsys, monkeypatch, command):
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+
+    returncode, _stdout, stderr = run(capsys, payload(command, cwd=repo))
+
+    assert returncode == 0, stderr
+
+
+@pytest.mark.parametrize("command", [
+    "ls -la && echo done",
+    "cat README.md",
+    "grep -rn TODO . | head -20",
+    "mkdir -p build && cp a b",
+])
+def test_a_plainly_harmless_command_is_still_none_of_our_business(
+        home, repo, capsys, monkeypatch, command):
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+
+    passes(capsys, payload(command, cwd=repo))
+
+    assert audit_lines(home) == []
