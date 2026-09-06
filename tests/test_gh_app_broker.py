@@ -484,3 +484,12 @@ def test_load_config_expands_a_tilde_in_the_private_key_path(monkeypatch, tmp_pa
 
     assert "~" not in expanded
     assert expanded == str(pathlib.Path.home() / "keys" / "app.pem")
+
+
+def test_api_omits_the_authorization_header_when_no_jwt_is_given():
+    with mock.patch("urllib.request.urlopen", return_value=_response({"id": 7})) as urlopen:
+        assert broker.api("https://api.github.com/users/x", method="GET") == {"id": 7}
+
+    request = urlopen.call_args[0][0]
+    assert request.get_header("Authorization") is None
+    assert request.get_header("User-agent") == broker.USER_AGENT

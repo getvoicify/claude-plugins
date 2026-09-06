@@ -118,10 +118,15 @@ def api_root():
     return os.environ.get("GH_APP_API_ROOT") or DEFAULT_API_ROOT
 
 
-def api(url, jwt, method="GET"):
-    """Call the GitHub REST API as the App and return the decoded JSON body."""
+def api(url, jwt=None, method="GET"):
+    """Call the GitHub REST API and return the decoded JSON body.
+
+    `jwt` is optional because a few App endpoints — the manifest conversion
+    among them — are authenticated by the one-time code in the URL instead.
+    """
     request = urllib.request.Request(url, method=method)
-    request.add_header("Authorization", f"Bearer {jwt}")
+    if jwt:
+        request.add_header("Authorization", f"Bearer {jwt}")
     request.add_header("Accept", "application/vnd.github+json")
     request.add_header("X-GitHub-Api-Version", "2022-11-28")
     request.add_header("User-Agent", USER_AGENT)
