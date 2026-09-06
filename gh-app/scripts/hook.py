@@ -43,6 +43,8 @@ WRAPPERS = ("env", "sudo", "command", "exec", "nohup", "time", "builtin")
 
 SHELLS = ("sh", "bash", "zsh", "dash", "ksh", "ash")
 
+EXPORTERS = ("export", "declare", "typeset", "readonly", "local")
+
 NESTING_LIMIT = 4
 
 NO_GIT_INSIDE = frozenset({
@@ -222,6 +224,26 @@ def may_run_git(command):
         program = head(segment)
         if program is not None and program not in NO_GIT_INSIDE:
             return True
+    return False
+
+
+def sets_gh_token(command):
+    """Whether the command really assigns `GH_TOKEN`, rather than just naming it.
+
+    A substring test cannot tell an assignment from prose, and reading a PR body
+    that reminds someone to set the variable as if it were an assignment hands
+    that gh call straight back to the operator's personal credentials.
+    """
+    for segment in command_segments(command):
+        index = head_index(segment)
+        program = None if index is None else os.path.basename(segment[index])
+        for position, word in enumerate(segment):
+            if word == "GH_TOKEN" and program in EXPORTERS and position > index:
+                return True
+            if not word.startswith("GH_TOKEN="):
+                continue
+            if index is None or position < index or program in EXPORTERS:
+                return True
     return False
 
 
@@ -410,7 +432,7 @@ def decide(data):
         return "block", command, blocked, target
 
     reasons = ["git keeps the App gitconfig"] if prefix else []
-    if runs_gh and "GH_TOKEN" not in command:
+    if runs_gh and not sets_gh_token(command):
         if target is None:
             reasons.append("no GitHub origin here: gh keeps the operator's credentials")
         else:

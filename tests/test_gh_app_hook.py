@@ -210,8 +210,41 @@ def test_the_export_precedes_a_whole_compound_chain(home, repo, capsys):
     assert not command.startswith("GH_TOKEN=")
 
 
-def test_a_command_already_carrying_the_token_is_not_wrapped_twice(home, repo, capsys):
-    passes(capsys, payload('export GH_TOKEN="$(cat token)"; gh pr create', cwd=repo))
+@pytest.mark.parametrize("command", [
+    'export GH_TOKEN="$(cat token)"; gh pr create',
+    "GH_TOKEN=abc gh pr create",
+    "export GH_TOKEN=abc; gh pr create",
+])
+def test_a_command_already_carrying_the_token_is_not_wrapped_twice(
+        home, repo, capsys, command):
+    passes(capsys, payload(command, cwd=repo))
+
+
+@pytest.mark.parametrize("command", [
+    'gh pr create --body "remember to set GH_TOKEN"',
+    "gh pr create -t x   # GH_TOKEN",
+    'gh issue comment 1 --body "run export GH_TOKEN=... first"',
+    "gh api /repos/o/r --field body=GH_TOKEN=unset",
+])
+def test_prose_that_merely_names_the_variable_still_gets_the_app_token(
+        home, repo, capsys, command):
+    assert 'export GH_TOKEN="$(' in rewritten(capsys, payload(command, cwd=repo)), (
+        "a mention of the variable is not an assignment, and must not drop gh "
+        "back onto the operator's personal credentials"
+    )
+
+
+def test_a_body_mentioning_the_variable_really_reaches_gh_with_the_app_token(
+        home, repo, capsys, monkeypatch):
+    stub_broker(home, monkeypatch)
+    binaries, observed = stub_gh(home)
+    command = rewritten(
+        capsys, payload('gh pr create --body "remember to set GH_TOKEN"', cwd=repo))
+
+    result = in_a_real_shell(command, repo, binaries)
+
+    assert result.returncode == 0, result.stderr
+    assert observed.read_text(encoding="utf-8") == SENTINEL
 
 
 def test_the_decision_leaves_the_permission_flow_alone(home, repo, capsys):
