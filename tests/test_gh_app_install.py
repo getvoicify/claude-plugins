@@ -472,3 +472,51 @@ def test_the_installed_broker_runs_as_its_own_process_once_the_source_tree_is_go
         "as a standalone process; --help is the only entry point that reaches "
         "no network"
     )
+
+
+def test_the_install_set_is_the_import_closure_of_the_entry_points():
+    assert install.INSTALLED_SCRIPTS == install.import_closure(SOURCE_DIR)
+
+
+def test_the_install_set_leaves_out_what_no_entry_point_reaches():
+    assert "provision.py" not in install.INSTALLED_SCRIPTS, (
+        "provision.py opens a browser and a loopback listener to register the "
+        "App once; nothing on the credential path may reach it"
+    )
+    assert "install.py" not in install.INSTALLED_SCRIPTS
+
+
+def test_a_sibling_a_script_grows_a_dependency_on_joins_the_install_set(tmp_path):
+    source = tmp_path / "scripts"
+    source.mkdir()
+    (source / "broker.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "credential_helper.py").write_text("import broker\n", encoding="utf-8")
+    (source / "gitconfig.py").write_text("import broker\nimport newcomer\n", encoding="utf-8")
+    (source / "hook.py").write_text("import broker\nimport gitconfig\n", encoding="utf-8")
+    (source / "newcomer.py").write_text("VALUE = 2\n", encoding="utf-8")
+    (source / "provision.py").write_text("import broker\n", encoding="utf-8")
+    (source / "install.py").write_text("import gitconfig\n", encoding="utf-8")
+
+    assert install.import_closure(source) == (
+        "broker.py", "credential_helper.py", "gitconfig.py", "hook.py", "newcomer.py"
+    ), "a hand-maintained tuple goes stale the moment somebody adds an import"
+
+
+def test_the_closure_follows_a_from_import_as_well_as_a_plain_one(tmp_path):
+    source = tmp_path / "scripts"
+    source.mkdir()
+    (source / "broker.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (source / "credential_helper.py").write_text("from broker import VALUE\n", encoding="utf-8")
+    (source / "hook.py").write_text("import os\n", encoding="utf-8")
+
+    assert install.import_closure(source) == ("broker.py", "credential_helper.py", "hook.py")
+
+
+def test_the_closure_ignores_imports_that_are_not_siblings(tmp_path):
+    source = tmp_path / "scripts"
+    source.mkdir()
+    (source / "credential_helper.py").write_text("import json\nimport urllib.request\n",
+                                                 encoding="utf-8")
+    (source / "hook.py").write_text("import pathlib\n", encoding="utf-8")
+
+    assert install.import_closure(source) == ("credential_helper.py", "hook.py")
