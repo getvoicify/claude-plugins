@@ -340,3 +340,135 @@ def test_the_install_script_is_executable_with_a_python_shebang():
 
     assert os.access(script, os.X_OK)
     assert script.read_text(encoding="utf-8").startswith("#!/usr/bin/env python3\n")
+
+
+@pytest.fixture
+def orphaned(tmp_path, rsa_key):
+    """An install whose source tree is gone, the way a merged worktree leaves it.
+
+    Every script sits in one directory in the source tree, so a missing sibling
+    resolves there and nothing notices. Only the installed copy — with the tree
+    it came from deleted — shows whether the installed set closes over its own
+    imports.
+    """
+    doomed = tmp_path / "worktree" / "scripts"
+    doomed.parent.mkdir(parents=True)
+    shutil.copytree(SOURCE_DIR, doomed, ignore=shutil.ignore_patterns("__pycache__"))
+    app_home = tmp_path / "github-app"
+    write_app_config(app_home / "config.json", rsa_key)
+    (tmp_path / ".gitconfig").write_text("[core]\n\tautocrlf = input\n", encoding="utf-8")
+    env = dict(os.environ,
+               HOME=str(tmp_path),
+               GH_APP_HOME=str(app_home),
+               GH_APP_CONFIG=str(app_home / "config.json"),
+               GH_APP_CACHE_DIR=str(app_home / "cache"),
+               GH_APP_GITCONFIG=str(app_home / "gitconfig"),
+               GH_APP_AUDIT_LOG=str(app_home / "audit.log"))
+    env.pop("GIT_CONFIG_GLOBAL", None)
+    result = subprocess.run([sys.executable, str(doomed / "install.py")],
+                            capture_output=True, text=True, timeout=60, env=env)
+    assert result.returncode == 0, result.stderr
+    shutil.rmtree(doomed.parent)
+    return app_home / "scripts", env
+
+
+def in_process(env, script, argv=(), stdin=None, cwd=None):
+    """Run an installed script the way whatever calls it would."""
+    return subprocess.run([sys.executable, str(script), *argv], input=stdin,
+                          capture_output=True, text=True, timeout=60, env=env,
+                          cwd=None if cwd is None else str(cwd))
+
+
+def hook_payload(command, cwd):
+    """The PreToolUse payload Claude Code writes on the hook's stdin."""
+    return json.dumps({"tool_name": "Bash", "cwd": str(cwd),
+                       "tool_input": {"command": command}})
+
+
+def test_every_installed_script_imports_once_the_source_tree_is_gone(orphaned):
+    scripts, env = orphaned
+
+    broken = {}
+    for script in sorted(scripts.glob("*.py")):
+        result = subprocess.run([sys.executable, "-c", f"import {script.stem}"],
+                                capture_output=True, text=True, timeout=60,
+                                env=env, cwd=str(scripts))
+        if result.returncode != 0:
+            broken[script.name] = result.stderr.strip().splitlines()[-1]
+
+    assert broken == {}, (
+        "an installed script that cannot import its own siblings is dead on "
+        "arrival, and the source tree hides it because everything is one "
+        f"directory there: {broken}"
+    )
+
+
+HOOK_COMMANDS = [
+    "git push origin main",
+    "git commit -m 'a message about credential.helper'",
+    "gh pr create --fill",
+    "cd sub && git status",
+    "ls -la",
+]
+
+
+@pytest.mark.parametrize("command", HOOK_COMMANDS)
+def test_the_installed_hook_decides_rather_than_crashing(orphaned, tmp_path, command):
+    scripts, env = orphaned
+
+    result = in_process(env, scripts / "hook.py", stdin=hook_payload(command, tmp_path))
+
+    assert result.returncode in (0, 2), (
+        "exit 1 is a non-blocking hook error: Claude Code runs the command "
+        f"anyway, so a crashing hook enforces nothing at all. {result.stderr}"
+    )
+    assert "Traceback" not in result.stderr
+    assert "ModuleNotFoundError" not in result.stderr
+
+
+def test_the_installed_hook_still_blocks_a_bypass(orphaned, tmp_path):
+    scripts, env = orphaned
+
+    result = in_process(env, scripts / "hook.py",
+                        stdin=hook_payload("git -c credential.helper= push", tmp_path))
+
+    assert result.returncode == 2, result.stderr
+    assert "credential.helper" in result.stderr
+    assert result.stdout == ""
+
+
+def test_the_installed_hook_still_puts_git_back_on_the_app_gitconfig(orphaned, tmp_path):
+    scripts, env = orphaned
+
+    result = in_process(env, scripts / "hook.py",
+                        stdin=hook_payload("git push origin main", tmp_path))
+
+    assert result.returncode == 0, result.stderr
+    updated = json.loads(result.stdout)["hookSpecificOutput"]["updatedInput"]["command"]
+    assert env["GH_APP_GITCONFIG"] in updated
+    assert updated.endswith("git push origin main")
+
+
+def test_the_installed_gitconfig_renders_once_the_source_tree_is_gone(orphaned, tmp_path):
+    scripts, env = orphaned
+    output = tmp_path / "rendered-gitconfig"
+
+    result = in_process(env, scripts / "gitconfig.py", ["--output", str(output)])
+
+    assert result.returncode == 0, result.stderr
+    assert "Traceback" not in result.stderr
+    assert f"{BOT_USER_ID}+{APP_SLUG}[bot]@users.noreply.github.com" in (
+        output.read_text(encoding="utf-8"))
+
+
+def test_the_installed_broker_runs_as_its_own_process_once_the_source_tree_is_gone(orphaned):
+    scripts, env = orphaned
+
+    result = in_process(env, scripts / "broker.py", ["--help"])
+
+    assert result.returncode == 0, result.stderr
+    assert "owner" in result.stdout, (
+        "the hook shells out to broker.py by path, so it has to keep working "
+        "as a standalone process; --help is the only entry point that reaches "
+        "no network"
+    )

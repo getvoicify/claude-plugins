@@ -317,7 +317,7 @@ def test_a_symlink_planted_at_the_private_key_path_never_receives_the_key(tmp_pa
     path = home / f"{APP_SLUG}.private-key.pem"
     path.symlink_to(target)
 
-    provision.write_private(path, PEM)
+    broker.write_private(path, PEM)
 
     assert PEM not in target.read_text(encoding="utf-8"), (
         "a symlink planted at the key path must not redirect the private key"
@@ -334,7 +334,7 @@ def test_a_world_readable_config_never_holds_the_secret(tmp_path):
     path.chmod(0o644)
 
     with path.open("rb") as world_readable:
-        provision.write_private(path, PEM)
+        broker.write_private(path, PEM)
         left_behind = world_readable.read().decode("utf-8")
 
     assert PEM not in left_behind, (
@@ -361,12 +361,6 @@ def test_the_bot_user_id_comes_from_the_user_lookup_not_the_app_id(registered):
     assert written["bot_user_id"] == BOT_USER_ID
     assert written["bot_user_id"] != written["app_id"]
     assert written["bot_name"] == f"{APP_SLUG}[bot]"
-
-
-def test_the_bot_email_is_the_user_id_plus_the_bot_login():
-    assert provision.bot_email(49699333, "dependabot") == (
-        "49699333+dependabot[bot]@users.noreply.github.com"
-    )
 
 
 def test_the_printed_bot_email_carries_the_bot_user_id_not_the_app_id(registered):

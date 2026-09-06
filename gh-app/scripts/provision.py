@@ -37,10 +37,6 @@ CONVERSION_KEYS = ("id", "slug", "pem")
 
 CALLBACK_TIMEOUT_SECONDS = 600
 
-SECRET_DIR_MODE = 0o700
-SECRET_FILE_MODE = 0o600
-
-
 class ProvisionError(broker.BrokerError):
     """Any failure that stops the App from being registered."""
 
@@ -190,23 +186,13 @@ def exchange_code(code):
     return payload
 
 
-def bot_name(slug):
-    """The login GitHub gives the App's bot account."""
-    return f"{slug}[bot]"
-
-
 def fetch_bot_user_id(slug):
     """The bot account's *user* id, which is not the App id."""
-    path = urllib.parse.quote(bot_name(slug), safe="")
+    path = urllib.parse.quote(broker.bot_name(slug), safe="")
     payload = broker.api(f"{broker.api_root()}/users/{path}")
     if not payload.get("id"):
-        raise ProvisionError(f"no user id for {bot_name(slug)}")
+        raise ProvisionError(f"no user id for {broker.bot_name(slug)}")
     return payload["id"]
-
-
-def bot_email(user_id, slug):
-    """The noreply address that links a commit to the bot account."""
-    return f"{user_id}+{bot_name(slug)}@users.noreply.github.com"
 
 
 def private_key_path(slug):
@@ -214,27 +200,22 @@ def private_key_path(slug):
     return broker.config_path().parent / f"{slug}.private-key.pem"
 
 
-def write_private(path, text):
-    """Write `text` to `path`, readable only by the owning user."""
-    return broker.write_secret(path, text, SECRET_FILE_MODE, SECRET_DIR_MODE)
-
-
 def provision(code, org):
     """Convert `code` into a registered App and persist what the broker needs."""
     payload = exchange_code(code)
     slug = payload["slug"]
     bot_user_id = fetch_bot_user_id(slug)
-    key_path = write_private(private_key_path(slug), payload["pem"])
+    key_path = broker.write_private(private_key_path(slug), payload["pem"])
     config = {
         "app_id": payload["id"],
         "app_slug": slug,
         "private_key_path": str(key_path),
         "bot_user_id": bot_user_id,
-        "bot_name": bot_name(slug),
+        "bot_name": broker.bot_name(slug),
         "org": org,
         "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    write_private(broker.config_path(), json.dumps(config, indent=2) + "\n")
+    broker.write_private(broker.config_path(), json.dumps(config, indent=2) + "\n")
     return config
 
 
@@ -245,7 +226,7 @@ def summary(config):
         "GitHub App registered.",
         f"  app id:      {config['app_id']}",
         f"  slug:        {slug}",
-        f"  bot email:   {bot_email(config['bot_user_id'], slug)}",
+        f"  bot email:   {broker.bot_email(config['bot_user_id'], slug)}",
         f"  config:      {broker.config_path()}",
         f"  install it:  https://github.com/apps/{slug}/installations/new",
     ]

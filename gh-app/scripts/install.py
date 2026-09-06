@@ -27,7 +27,6 @@ import sys
 
 import broker
 import gitconfig
-import provision
 
 
 DEFAULT_HOME = "~/.claude/github-app"
@@ -131,8 +130,8 @@ def render_gitconfig(target):
     if not gh:
         sys.stderr.write("gh not found: git cannot fall back to your own credentials "
                          "on repos the App is not installed on.\n")
-    return provision.write_private(gitconfig_path(),
-                                   gitconfig.render(config, gh, helper=target / HELPER_NAME))
+    return broker.write_private(gitconfig_path(),
+                                gitconfig.render(config, gh, helper=target / HELPER_NAME))
 
 
 def settings_snippet(target):

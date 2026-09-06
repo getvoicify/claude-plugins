@@ -150,6 +150,16 @@ def test_load_config_raises_when_a_required_key_is_absent(monkeypatch, tmp_path)
         broker.load_config()
 
 
+def test_the_bot_login_is_the_slug_with_a_bot_suffix():
+    assert broker.bot_name("dependabot") == "dependabot[bot]"
+
+
+def test_the_bot_email_is_the_user_id_plus_the_bot_login():
+    assert broker.bot_email(49699333, "dependabot") == (
+        "49699333+dependabot[bot]@users.noreply.github.com"
+    )
+
+
 def test_config_error_is_a_broker_error():
     assert issubclass(broker.ConfigError, broker.BrokerError)
 

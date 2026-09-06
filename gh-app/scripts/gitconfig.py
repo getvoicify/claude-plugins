@@ -26,7 +26,6 @@ import shutil
 import sys
 
 import broker
-import provision
 
 
 DEFAULT_GITCONFIG_PATH = "~/.claude/github-app/gitconfig"
@@ -97,8 +96,8 @@ def render(config, gh=None, helper=None):
         "    insteadOf = ssh://git@github.com/",
         "",
         "[user]",
-        f"    name = {config.get('bot_name') or provision.bot_name(slug)}",
-        f"    email = {provision.bot_email(user_id, slug)}",
+        f"    name = {config.get('bot_name') or broker.bot_name(slug)}",
+        f"    email = {broker.bot_email(user_id, slug)}",
     ]
     return "\n".join(lines) + "\n"
 
@@ -122,7 +121,7 @@ def main(argv=None):
     except broker.BrokerError as err:
         sys.stderr.write(f"{err}\n")
         return 1
-    provision.write_private(path, text)
+    broker.write_private(path, text)
     print(path)
     return 0
 

@@ -32,6 +32,9 @@ CACHE_DIR_MODE = 0o700
 CACHE_FILE_MODE = 0o600
 CACHE_MIN_REMAINING_SECONDS = 300
 
+SECRET_DIR_MODE = 0o700
+SECRET_FILE_MODE = 0o600
+
 EXIT_NOT_INSTALLED = 3
 
 JWT_SKEW_SECONDS = 60
@@ -73,6 +76,16 @@ def load_config(path=None):
         raise ConfigError(f"{path}: missing required key(s): {', '.join(missing)}")
     config["private_key_path"] = str(pathlib.Path(config["private_key_path"]).expanduser())
     return config
+
+
+def bot_name(slug):
+    """The login GitHub gives the App's bot account."""
+    return f"{slug}[bot]"
+
+
+def bot_email(user_id, slug):
+    """The noreply address that links a commit to the bot account."""
+    return f"{user_id}+{bot_name(slug)}@users.noreply.github.com"
 
 
 def b64url(raw):
@@ -236,6 +249,11 @@ def write_secret(path, text, file_mode, dir_mode):
         temp.unlink(missing_ok=True)
         raise
     return path
+
+
+def write_private(path, text):
+    """Write `text` to `path`, readable only by the owning user."""
+    return write_secret(path, text, SECRET_FILE_MODE, SECRET_DIR_MODE)
 
 
 def write_cache(owner, repo, token, expires_at):
