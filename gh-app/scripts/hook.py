@@ -69,6 +69,8 @@ INLINE_CREDENTIALS = re.compile(r"https://[^/\s@]+@github\.com", re.IGNORECASE)
 
 SSH_GITHUB_URL = re.compile(r"^(?:git@github\.com:|ssh://git@github\.com/)", re.IGNORECASE)
 
+REPO_FLAGS = ("--repo", "-R")
+
 CREDENTIAL_KEY = re.compile(r"^credential\.(?:.+\.)?helper$", re.IGNORECASE)
 
 CONFIG_READS = ("--get", "--get-all", "--get-regexp", "--get-urlmatch",
@@ -383,6 +385,105 @@ def repo_from_remote(url):
     return parts[0], parts[1]
 
 
+def every_segment(command, depth=NESTING_LIMIT):
+    """Every command segment in `command`, through shell wrappers included."""
+    found = list(command_segments(command))
+    if depth > 0:
+        for nested in nested_commands(command):
+            found.extend(every_segment(nested, depth - 1))
+    return found
+
+
+def named_repo(segment):
+    """The `--repo`/`-R` value a gh segment carries, or None if it names none.
+
+    A word with whitespace in it is a quoted body rather than a flag, so a PR
+    comment explaining how to pass `-R owner/repo` stays the prose it is.
+    """
+    for index, word in enumerate(segment):
+        if len(word.split()) != 1:
+            continue
+        if word in REPO_FLAGS:
+            return segment[index + 1] if index + 1 < len(segment) else ""
+        if word.startswith("--repo="):
+            return word.partition("=")[2]
+        if word.startswith("-R") and len(word) > 2:
+            return word[2:]
+    return None
+
+
+def named_directory(segment, start):
+    """The directory a `git -C <dir>` segment runs in, or None if it names none.
+
+    Only the options ahead of the subcommand count, which is git's own rule:
+    the `-C` in `git diff -C50` is a rename threshold, not a directory.
+    """
+    index = start + 1
+    while index < len(segment):
+        word = segment[index]
+        if word == "-C":
+            return segment[index + 1] if index + 1 < len(segment) else ""
+        if word.startswith("-C") and len(word) > 2 and len(word.split()) == 1:
+            return word[2:]
+        if word == "-c":
+            index += 2
+            continue
+        if not word.startswith("-"):
+            return None
+        index += 1
+    return None
+
+
+def repo_from_flag(value):
+    """`(owner, repo)` for a gh `--repo` value, or None if it names no GitHub repo."""
+    text = value or ""
+    if not text or len(text.split()) != 1:
+        return None
+    from_url = repo_from_remote(text)
+    if from_url is not None:
+        return from_url
+    parts = text.split("/")
+    if len(parts) != 2 or not all(parts):
+        return None
+    owner, repo = parts
+    if repo.endswith(".git"):
+        repo = repo[: -len(".git")]
+    return (owner, repo) if repo else None
+
+
+def target_repo(command, cwd):
+    """The repo the command actually targets, or None when nothing resolves one.
+
+    Reading the target off `cwd` alone exports the wrong installation's token
+    over a command that says outright what it is aiming at: `gh pr create
+    --repo other/repo`, `gh issue list -R other/repo`, `git -C ../other push`.
+    The token that arrives is for whatever repo the shell happens to sit in,
+    which turns a call the operator's own credentials would have answered into
+    a 404. So when the command names a target, that target wins.
+
+    When the named target resolves to nothing, the answer is no repo at all
+    rather than a fall back to `cwd`: no token leaves gh on the operator's
+    credentials, which may well work, while the wrong token cannot.
+    """
+    for segment in every_segment(command):
+        index = head_index(segment)
+        if index is None:
+            continue
+        program = os.path.basename(segment[index])
+        if program == "gh":
+            named = named_repo(segment)
+            if named is not None:
+                return repo_from_flag(named)
+        elif program == "git":
+            directory = named_directory(segment, index)
+            if not directory:
+                if directory is not None:
+                    return None
+                continue
+            return repo_for_cwd(os.path.join(str(cwd or "."), directory))
+    return repo_for_cwd(cwd)
+
+
 def repo_for_cwd(cwd):
     """`(owner, repo)` for the origin of the repo at `cwd`, or None."""
     try:
@@ -508,7 +609,7 @@ def decide(data):
     if not (prefix or runs_gh or invokes(command, "git")):
         return "ignore", command, "no git or gh in the command", None
 
-    target = repo_for_cwd(data.get("cwd"))
+    target = target_repo(command, data.get("cwd"))
 
     blocked = blocked_reason(command, tokens)
     if blocked:

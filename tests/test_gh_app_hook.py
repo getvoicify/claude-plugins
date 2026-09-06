@@ -325,6 +325,94 @@ def test_a_plain_git_command_is_not_given_a_gh_token(home, repo, capsys):
     passes(capsys, payload("git status", cwd=repo))
 
 
+OTHER_OWNER = "someone-else"
+OTHER_REPO = "other-repo"
+
+
+@pytest.fixture
+def other_repo(home):
+    """A second work tree, so an explicitly named target can differ from the cwd's."""
+    if GIT is None:
+        pytest.skip("real git is not installed")
+    path = home / "elsewhere"
+    path.mkdir()
+    assert git(["-C", str(path), "init", "-q", "-b", "main"]).returncode == 0
+    assert git(["-C", str(path), "remote", "add", "origin",
+                f"https://github.com/{OTHER_OWNER}/{OTHER_REPO}.git"]).returncode == 0
+    return path
+
+
+@pytest.mark.parametrize("command", [
+    f"gh pr create --repo {OTHER_OWNER}/{OTHER_REPO}",
+    f"gh issue list -R {OTHER_OWNER}/{OTHER_REPO}",
+    f"gh pr view --repo={OTHER_OWNER}/{OTHER_REPO}",
+    f"gh pr view -R{OTHER_OWNER}/{OTHER_REPO}",
+    f"gh pr view --repo https://github.com/{OTHER_OWNER}/{OTHER_REPO}",
+])
+def test_a_gh_command_that_names_its_repo_gets_that_repos_token(home, repo, capsys, command):
+    rewrite = rewritten(capsys, payload(command, cwd=repo))
+
+    assert f" {OTHER_OWNER} {OTHER_REPO} " in rewrite
+    assert f" {OWNER} {REPO} " not in rewrite, (
+        "the cwd's installation token 404s against the repo the command names"
+    )
+
+
+def test_a_gh_command_that_names_its_repo_is_audited_against_it(home, repo, capsys):
+    run(capsys, payload(f"gh pr create --repo {OTHER_OWNER}/{OTHER_REPO}", cwd=repo))
+
+    assert last_audit(home)["repo"] == f"{OTHER_OWNER}/{OTHER_REPO}"
+
+
+def test_a_git_command_that_names_another_tree_targets_that_tree(
+        home, repo, other_repo, capsys):
+    run(capsys, payload(f"git -C {other_repo} push origin main", cwd=repo))
+
+    assert last_audit(home)["repo"] == f"{OTHER_OWNER}/{OTHER_REPO}"
+
+
+def test_a_relative_git_c_is_resolved_against_the_commands_own_cwd(
+        home, repo, other_repo, capsys):
+    run(capsys, payload("git -C ../elsewhere push origin main", cwd=repo))
+
+    assert last_audit(home)["repo"] == f"{OTHER_OWNER}/{OTHER_REPO}"
+
+
+def test_gh_alongside_a_named_tree_carries_that_trees_token(
+        home, repo, other_repo, capsys):
+    rewrite = rewritten(capsys, payload(f"git -C {other_repo} fetch && gh pr create", cwd=repo))
+
+    assert f" {OTHER_OWNER} {OTHER_REPO} " in rewrite
+    assert f" {OWNER} {REPO} " not in rewrite
+
+
+@pytest.mark.parametrize("command", [
+    "gh pr create --repo not-a-repo",
+    "gh issue list -R",
+    "gh pr view --repo https://example.com/o/r",
+    "git -C /no/such/tree push && gh pr create",
+])
+def test_an_unresolvable_named_target_gets_no_token_at_all(home, repo, capsys, command):
+    returncode, stdout, stderr = run(capsys, payload(command, cwd=repo))
+
+    assert returncode == 0, stderr
+    assert "GH_TOKEN" not in stdout, (
+        "no token falls back to the operator's credentials; the wrong token just fails"
+    )
+    assert last_audit(home)["repo"] is None
+
+
+@pytest.mark.parametrize("command", [
+    'gh pr comment --body "pass -R owner/repo to target another repo"',
+    "git diff -C50 --stat",
+    'git commit -m "use git -C elsewhere to run it over there"',
+])
+def test_a_flag_named_in_prose_does_not_repoint_the_target(home, repo, capsys, command):
+    run(capsys, payload(command, cwd=repo))
+
+    assert last_audit(home)["repo"] == f"{OWNER}/{REPO}"
+
+
 SENTINEL = "app-token-sentinel-not-real"
 
 
