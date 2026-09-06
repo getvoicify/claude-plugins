@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""A PreToolUse hook that keeps Bash's git and gh on the GitHub App identity.
+
+Configuration alone cannot enforce the App, because `gh` erases the credential
+chain: it runs git with `-c credential.helper=` plus its own
+`gh auth git-credential` helper, and command-line config outranks every config
+file. So every gh-driven git operation authenticates as the human operator no
+matter what the rendered gitconfig says. Exporting `GH_TOKEN` fixes both halves
+at once — gh's own API calls and the git operations gh drives.
+
+Nothing here may ever break Bash. The hook ships before the App is provisioned,
+so a missing config, an unreadable payload, or a repo it cannot identify all
+mean "pass the command through untouched".
+"""
+import datetime
+import json
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+
+import broker
+import gitconfig
+
+
+EXIT_BLOCK = 2
+
+BROKER_SCRIPT = pathlib.Path(__file__).resolve().parent / "broker.py"
+
+REMOTE_TIMEOUT_SECONDS = 10
+
+REMOTE_PREFIXES = (
+    "git@github.com:",
+    "ssh://git@github.com/",
+    "https://github.com/",
+)
+
+SEPARATORS = (";", "&&", "||", "|", "&", "(", ")", "{", "}", "\n")
+
+WRAPPERS = ("env", "sudo", "command", "exec", "nohup", "time", "builtin")
+
+ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+CREDENTIAL_OVERRIDE = re.compile(r"^credential\.(?:.+\.)?helper=", re.IGNORECASE)
+
+INLINE_CREDENTIALS = re.compile(r"https://[^/\s@]+@github\.com", re.IGNORECASE)
+
+SSH_GITHUB_URL = re.compile(r"^(?:git@github\.com:|ssh://git@github\.com/)", re.IGNORECASE)
+
+DEFAULT_AUDIT_LOG = "~/.claude/github-app/audit.log"
+AUDIT_DIR_MODE = 0o700
+AUDIT_FILE_MODE = 0o600
+
+REDACTED = "<redacted>"
+
+INLINE_SECRET = re.compile(r"(https://)[^/\s@]+(@)", re.IGNORECASE)
+
+SECRET_ASSIGNMENT = re.compile(r"\b(token|password)=[^\s'\"]+", re.IGNORECASE)
+
+SECRET_TOKENS = (
+    re.compile(r"github_pat_[A-Za-z0-9_]+"),
+    re.compile(r"gh[pousr]_[A-Za-z0-9]+"),
+)
+
+
+def tokenize(command):
+    """The words a shell would see, operators kept as words of their own."""
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    try:
+        return list(lexer)
+    except ValueError:
+        return command.split()
+
+
+def segments(tokens):
+    """`tokens` split at the operators that start a fresh command."""
+    found = []
+    current = []
+    for token in tokens:
+        if token in SEPARATORS:
+            found.append(current)
+            current = []
+        else:
+            current.append(token)
+    found.append(current)
+    return [segment for segment in found if segment]
+
+
+def head(segment):
+    """The program a segment runs, past its env assignments and wrappers."""
+    seen_wrapper = False
+    for word in segment:
+        if ASSIGNMENT.match(word) or word in WRAPPERS:
+            seen_wrapper = seen_wrapper or word in WRAPPERS
+            continue
+        if seen_wrapper and word.startswith("-"):
+            continue
+        return os.path.basename(word)
+    return None
+
+
+def command_segments(command):
+    """Every command `command` would run, newline-separated ones included.
+
+    Segmenting line by line is what catches `cd sub<newline>gh pr create`:
+    shlex reads a newline as plain whitespace, so one tokenization of the whole
+    string would see a single long `cd` invocation and hand gh no token. The
+    block checks below stay on the whole-command tokenization on purpose —
+    there a quoted body must survive as one token, so a commit message about
+    `git remote set-url` reads as the prose it is.
+    """
+    found = []
+    for line in command.splitlines():
+        found.extend(segments(tokenize(line)))
+    return found
+
+
+def invokes(command, program):
+    """Whether any command in `command` runs `program`."""
+    return any(head(segment) == program for segment in command_segments(command))
+
+
+def credential_override(tokens):
+    """Whether the command overrides a credential helper on git's command line."""
+    for index, token in enumerate(tokens):
+        if CREDENTIAL_OVERRIDE.match(token) and index and tokens[index - 1] == "-c":
+            return True
+        if token.startswith("-c") and CREDENTIAL_OVERRIDE.match(token[2:]):
+            return True
+    return False
+
+
+def ssh_remote_rewrite(tokens):
+    """Whether the command repoints a remote at an SSH GitHub URL."""
+    for segment in segments(tokens):
+        if head(segment) != "git" or "remote" not in segment or "set-url" not in segment:
+            continue
+        if any(SSH_GITHUB_URL.match(word) for word in segment):
+            return True
+    return False
+
+
+def foreign_gitconfig(tokens):
+    """The `GIT_CONFIG_GLOBAL` value the command sets, if it is not ours."""
+    ours = str(gitconfig.gitconfig_path())
+    for token in tokens:
+        if not token.startswith("GIT_CONFIG_GLOBAL="):
+            continue
+        value = token.partition("=")[2]
+        if str(pathlib.Path(value).expanduser()) != ours:
+            return value
+    return None
+
+
+def blocked_reason(command, tokens):
+    """Why this command must not run, or None when it may."""
+    if credential_override(tokens):
+        return ("blocked: -c credential.helper= overrides the credential chain on the "
+                "command line, which outranks every config file and drops Claude back "
+                "onto your personal credentials. Drop the -c flag and let the "
+                "GitHub App credential helper answer.")
+    if INLINE_CREDENTIALS.search(command):
+        return ("blocked: an inline https://<credentials>@github.com URL authenticates as "
+                "whoever owns that secret, not as the GitHub App — and leaks the secret "
+                "into the transcript. Use a plain https://github.com/<owner>/<repo> URL.")
+    if any(token.startswith("GIT_SSH_COMMAND=") for token in tokens):
+        return ("blocked: GIT_SSH_COMMAND= pushes git onto SSH, where the GitHub App has "
+                "no identity at all. Leave the remote on https://github.com/ so the App "
+                "credential helper can answer.")
+    if ssh_remote_rewrite(tokens):
+        return ("blocked: git remote set-url to an SSH GitHub URL undoes the insteadOf "
+                "rewrite that keeps git on the App. Set the remote to "
+                "https://github.com/<owner>/<repo>.git instead.")
+    foreign = foreign_gitconfig(tokens)
+    if foreign is not None:
+        return (f"blocked: GIT_CONFIG_GLOBAL={foreign} points away from the Claude "
+                f"gitconfig at {gitconfig.gitconfig_path()}, which carries the App's "
+                "credential chain and commit identity. Drop the assignment.")
+    return None
+
+
+def repo_from_remote(url):
+    """`(owner, repo)` for a GitHub remote URL, or None if it names no GitHub repo."""
+    text = (url or "").strip()
+    for prefix in REMOTE_PREFIXES:
+        if text.lower().startswith(prefix):
+            rest = text[len(prefix):]
+            break
+    else:
+        return None
+    if rest.endswith(".git"):
+        rest = rest[: -len(".git")]
+    parts = rest.strip("/").split("/")
+    if len(parts) != 2 or not all(parts):
+        return None
+    return parts[0], parts[1]
+
+
+def repo_for_cwd(cwd):
+    """`(owner, repo)` for the origin of the repo at `cwd`, or None."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(cwd or "."), "remote", "get-url", "origin"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=REMOTE_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return repo_from_remote(result.stdout.decode("utf-8", "replace"))
+
+
+def token_export(owner, repo):
+    """The prefix that hands `gh` an App token without ever spelling it out.
+
+    `export` rather than a bare `GH_TOKEN=... gh ...` prefix because the bare
+    form binds only to the first command of a chain: `GH_TOKEN=x cd sub && gh
+    ...` leaves gh with no token at all. Command substitution rather than a
+    minted literal so the token never reaches the transcript or the audit log,
+    and the `unset` keeps the soft fallback: no installation, no token, and gh
+    goes on using whatever credentials the operator already had.
+    """
+    call = " ".join(shlex.quote(part) for part in
+                    (sys.executable, str(BROKER_SCRIPT), owner, repo))
+    return (f'export GH_TOKEN="$({call} 2>/dev/null)"; '
+            '[ -n "$GH_TOKEN" ] || unset GH_TOKEN; ')
+
+
+def redact(command):
+    """`command` with every shape of secret it could carry blanked out.
+
+    The audit log outlives the session, so it errs towards blanking too much:
+    a redacted argument still tells you what ran, a leaked token does not.
+    """
+    text = INLINE_SECRET.sub(r"\1" + REDACTED + r"\2", command)
+    text = SECRET_ASSIGNMENT.sub(lambda match: f"{match.group(1)}={REDACTED}", text)
+    for pattern in SECRET_TOKENS:
+        text = pattern.sub(REDACTED, text)
+    return text
+
+
+def audit_log_path():
+    """Where decisions are recorded: `$GH_APP_AUDIT_LOG`, else the default."""
+    return pathlib.Path(os.environ.get("GH_APP_AUDIT_LOG") or DEFAULT_AUDIT_LOG).expanduser()
+
+
+def audit(action, reason, command, cwd, target):
+    """Append one decision to the audit log, never at the cost of the command."""
+    entry = {
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "cwd": cwd,
+        "repo": f"{target[0]}/{target[1]}" if target else None,
+        "action": action,
+        "reason": reason,
+        "command_redacted": redact(command),
+    }
+    path = audit_log_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(path.parent, AUDIT_DIR_MODE)
+        handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, AUDIT_FILE_MODE)
+        with os.fdopen(handle, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(entry) + "\n")
+        os.chmod(path, AUDIT_FILE_MODE)
+    except OSError:
+        pass
+    return entry
+
+
+def gitconfig_export(command):
+    """The prefix that puts a stripped environment back on the Claude gitconfig.
+
+    Subagents and alternate entry points do not always inherit
+    `GIT_CONFIG_GLOBAL`, and without it git falls back to the operator's own
+    `~/.gitconfig` — personal helper, personal commit identity and all.
+    """
+    if not invokes(command, "git") or "GIT_CONFIG_GLOBAL" in os.environ:
+        return ""
+    rendered = gitconfig.gitconfig_path()
+    if not rendered.exists():
+        return ""
+    return f"export GIT_CONFIG_GLOBAL={shlex.quote(str(rendered))}; "
+
+
+def decide(data):
+    """`(action, command, reason, target)` for one PreToolUse payload.
+
+    `ignore` is not one of the three audited actions: a Bash call that runs
+    neither git nor gh is none of this hook's business, and the log is a record
+    of identity decisions rather than a transcript of everything Claude runs.
+    """
+    command = (data.get("tool_input") or {}).get("command") or ""
+    tokens = tokenize(command)
+    if not (invokes(command, "git") or invokes(command, "gh")):
+        return "ignore", command, "no git or gh in the command", None
+
+    target = repo_for_cwd(data.get("cwd"))
+
+    blocked = blocked_reason(command, tokens)
+    if blocked:
+        return "block", command, blocked, target
+
+    prefix = gitconfig_export(command)
+    reasons = ["git keeps the App gitconfig"] if prefix else []
+    if invokes(command, "gh") and "GH_TOKEN" not in command:
+        if target is None:
+            reasons.append("no GitHub origin here: gh keeps the operator's credentials")
+        else:
+            prefix += token_export(*target)
+            reasons.append("gh carries the App token")
+
+    if not prefix:
+        return "pass", command, "; ".join(reasons) or "nothing to change", target
+    return "rewrite", prefix + command, "; ".join(reasons), target
+
+
+def main(argv=None, stdin=None):
+    """Read the PreToolUse payload on stdin and write the decision on stdout."""
+    try:
+        data = json.load(sys.stdin if stdin is None else stdin)
+    except (ValueError, OSError):
+        return 0
+    if not isinstance(data, dict) or data.get("tool_name") != "Bash":
+        return 0
+    if not broker.config_path().exists():
+        return 0
+
+    tool_input = data.get("tool_input") or {}
+    action, command, reason, target = decide(data)
+    if action == "ignore":
+        return 0
+    audit(action, reason, tool_input.get("command") or "", data.get("cwd") or "", target)
+    if action == "block":
+        sys.stderr.write(f"{reason}\n")
+        return EXIT_BLOCK
+    if action == "rewrite":
+        updated = dict(tool_input)
+        updated["command"] = command
+        json.dump({"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                          "updatedInput": updated}}, sys.stdout)
+        sys.stdout.write("\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

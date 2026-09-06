@@ -1,0 +1,15 @@
+{
+  "name": "gh-app",
+  "version": "0.1.0",
+  "description": "Signs Claude's git and gh work as a GitHub App: brokered installation tokens, a scoped gitconfig, and a PreToolUse hook that keeps Bash on the App identity",
+  "author": {
+    "name": "Epic Plugins"
+  },
+  "keywords": [
+    "github",
+    "github-app",
+    "credentials",
+    "identity",
+    "hooks"
+  ]
+}
