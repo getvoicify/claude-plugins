@@ -70,6 +70,9 @@ REPO_FLAGS = ("--repo", "-R")
 
 CREDENTIAL_KEY = re.compile(r"^credential\.(?:.+\.)?helper$", re.IGNORECASE)
 
+HEREDOC_DELIMITER = re.compile(
+    r"<<-?\s*(?:'([^']*)'|\"([^\"]*)\"|([A-Za-z_][A-Za-z0-9_]*))")
+
 CONFIG_READS = ("--get", "--get-all", "--get-regexp", "--get-urlmatch",
                 "--get-color", "--get-colorbool", "--list", "-l")
 
@@ -169,9 +172,9 @@ def command_segments(command):
     Segmenting line by line is what catches `cd sub<newline>gh pr create`:
     shlex reads a newline as plain whitespace, so one tokenization of the whole
     string would see a single long `cd` invocation and hand gh no token. The
-    block checks below stay on the whole-command tokenization on purpose —
-    there a quoted body must survive as one token, so a commit message about
-    `git remote set-url` reads as the prose it is.
+    block checks run both ways — see `blocked_reason` — because a quoted body
+    has to survive as one token there, so that a commit message about `git
+    remote set-url` reads as the prose it is.
     """
     found = []
     for line in command.splitlines():
@@ -334,8 +337,81 @@ def foreign_gitconfig(tokens):
     return None
 
 
+def scan_quotes(line, quote):
+    """The quote `line` leaves open, and the heredoc delimiter it opens."""
+    delimiter = None
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if char == "\\" and quote != "'":
+            index += 2
+            continue
+        if quote is None:
+            if char in "'\"":
+                quote = char
+            elif line.startswith("<<", index):
+                match = HEREDOC_DELIMITER.match(line, index)
+                if match:
+                    if delimiter is None:
+                        delimiter = next(word for word in match.groups() if word is not None)
+                    index = match.end()
+                    continue
+        elif char == quote:
+            quote = None
+        index += 1
+    return quote, delimiter
+
+
+def code_lines(command):
+    """The lines of `command` a shell would read as code rather than as text.
+
+    A line that opens inside a quote, or that falls inside a heredoc body, is
+    prose: a commit message about `git remote set-url` or a PR comment
+    explaining `git config credential.helper` says those words without running
+    them. Every other line is a command in its own right and has to be checked
+    as one, which is what a single tokenization of the whole string cannot do.
+    """
+    found = []
+    quote = None
+    heredoc = None
+    for line in command.splitlines():
+        if heredoc is not None:
+            if line.strip() == heredoc:
+                heredoc = None
+            continue
+        if quote is None:
+            found.append(line)
+        quote, delimiter = scan_quotes(line, quote)
+        if delimiter is not None and quote is None:
+            heredoc = delimiter
+    return found
+
+
 def blocked_reason(command, tokens):
-    """Why this command must not run, or None when it may."""
+    """Why this command must not run, or None when it may.
+
+    Checked as a whole and then line by line, because neither pass catches
+    what the other does. shlex reads a newline as plain whitespace, so one
+    tokenization of `cd sub<newline>git config --global credential.helper x`
+    sees a single long `cd` invocation and every rule keyed on the program a
+    segment runs — the `git config` and `git remote set-url` rules — looks
+    straight past it. The whole-command pass is what keeps a quoted body one
+    token, so a commit message about a bypass reads as the prose it is; the
+    per-line pass keeps that true for itself by skipping the lines
+    `code_lines` knows are quoted or heredoc text.
+    """
+    reason = bypass_reason(command, tokens)
+    if reason is not None:
+        return reason
+    for line in code_lines(command):
+        reason = bypass_reason(line, tokenize(line))
+        if reason is not None:
+            return reason
+    return None
+
+
+def bypass_reason(command, tokens):
+    """Why this one command must not run, or None when it may."""
     if credential_override(tokens):
         return ("blocked: -c credential.helper= overrides the credential chain on the "
                 "command line, which outranks every config file and drops Claude back "

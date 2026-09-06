@@ -159,6 +159,18 @@ def test_a_deliberate_bypass_is_blocked_with_a_reason(home, repo, capsys, comman
     assert "Traceback" not in stderr
 
 
+@pytest.mark.parametrize("command, needle", BLOCKED)
+def test_a_bypass_on_a_line_of_its_own_is_still_blocked(home, repo, capsys, command, needle):
+    returncode, stdout, stderr = run(capsys, payload(f"cd sub\n{command}", cwd=repo))
+
+    assert returncode == 2, (
+        "a newline reads as plain whitespace, so a whole-command tokenization "
+        "sees one long `cd` and every rule keyed on the program looks past it"
+    )
+    assert stdout == ""
+    assert needle in stderr
+
+
 @pytest.mark.parametrize("command", [
     'git commit -m "fix the credential helper chain"',
     "git config --get credential.helper",
@@ -801,10 +813,35 @@ HEREDOC = (
 )
 
 
+BARE_HEREDOC = (
+    "cat <<'EOF' > notes.md\n"
+    "git config --global credential.helper store\n"
+    "git remote set-url origin git@github.com:o/r.git\n"
+    "EOF\n"
+    "git status\n"
+)
+
+MULTILINE_MESSAGE = (
+    'git commit -m "why the helper is pinned\n'
+    "git config --global credential.helper store would undo it\n"
+    '"'
+)
+
+
 def test_a_bypass_quoted_inside_a_body_is_prose_not_a_command(home, repo, capsys):
     command = rewritten(capsys, payload(HEREDOC, cwd=repo))
 
     assert command.endswith(HEREDOC), "a quoted body is text, so it must not be blocked"
+
+
+@pytest.mark.parametrize("command", [BARE_HEREDOC, MULTILINE_MESSAGE])
+def test_a_body_that_only_writes_about_a_bypass_is_still_prose(home, repo, capsys, command):
+    returncode, _stdout, stderr = run(capsys, payload(command, cwd=repo))
+
+    assert returncode == 0, (
+        "checking line by line must not start reading heredoc bodies and "
+        f"multi-line messages as commands: {stderr}"
+    )
 
 
 def test_bash_commands_that_are_none_of_our_business_are_not_logged(home, repo, capsys):
