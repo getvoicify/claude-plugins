@@ -375,6 +375,26 @@ def test_an_ssh_remote_resolves_to_https_for_both_fetch_and_push(home, capsys):
     )
 
 
+def app_config(home):
+    """The config.json the fixture wrote, parsed."""
+    return json.loads(pathlib.Path(os.environ["GH_APP_CONFIG"]).read_text(encoding="utf-8"))
+
+
+def test_the_helper_can_be_pointed_at_a_copy_outside_the_source_tree(home):
+    elsewhere = home / "installed" / "credential_helper.py"
+
+    text = gitconfig.render(app_config(home), gh=None, helper=elsewhere)
+
+    assert f"helper = !{sys.executable} {elsewhere}" in text
+    assert str(HELPER_SCRIPT) not in text
+
+
+def test_the_helper_defaults_to_the_script_beside_this_module(home):
+    text = gitconfig.render(app_config(home), gh=None)
+
+    assert f"helper = !{sys.executable} {HELPER_SCRIPT}" in text
+
+
 SPACED_USERNAME = "x-access-token"
 SPACED_PASSWORD = "spaced-helper-secret-not-real"
 

@@ -60,8 +60,13 @@ def gh_path():
     return HOMEBREW_GH if os.path.exists(HOMEBREW_GH) else None
 
 
-def render(config, gh=None):
-    """The gitconfig text for `config`, byte-identical from one run to the next."""
+def render(config, gh=None, helper=None):
+    """The gitconfig text for `config`, byte-identical from one run to the next.
+
+    `helper` names the credential helper the file points at. It defaults to the
+    copy beside this module, and `install.py` overrides it so the long-lived
+    file names the installed copy rather than whatever tree rendered it.
+    """
     user_id = config.get("bot_user_id")
     if not user_id:
         raise GitconfigError(
@@ -69,9 +74,10 @@ def render(config, gh=None):
             "signing commits with the app id, which links them to no account"
         )
     slug = config["app_slug"]
+    helper = HELPER_SCRIPT if helper is None else helper
     helpers = [
         "    helper =",
-        f"    helper = !{shlex.quote(sys.executable)} {shlex.quote(str(HELPER_SCRIPT))}",
+        f"    helper = !{shlex.quote(sys.executable)} {shlex.quote(str(helper))}",
     ]
     if gh:
         helpers.append(f"    helper = !{shlex.quote(gh)} auth git-credential")
