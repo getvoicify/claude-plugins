@@ -8,6 +8,11 @@
       "name": "epic",
       "source": "./epic",
       "description": "Unified GitHub epic driver: drive epics via sub-issues + ProjectV2, brainstorm new epics, migrate legacy task-list epics"
+    },
+    {
+      "name": "gh-app",
+      "source": "./gh-app",
+      "description": "Signs Claude's git and gh work as a GitHub App: brokered installation tokens, a scoped gitconfig, and a PreToolUse hook that keeps Bash on the App identity"
     }
   ]
 }

@@ -763,12 +763,32 @@ def test_the_registered_command_points_at_a_script_that_exists():
     assert HOOK_SCRIPT.exists()
 
 
-def test_this_pr_leaves_the_marketplace_alone():
+def test_the_marketplace_lists_both_plugins():
     plugins = manifest(REPO_ROOT / ".claude-plugin" / "marketplace.json")["plugins"]
 
-    assert [plugin["name"] for plugin in plugins] == ["epic"], (
-        "enabling gh-app is a later PR; this one ships inert"
+    assert [plugin["name"] for plugin in plugins] == ["epic", "gh-app"], (
+        "the catalog ships both plugins; gh-app is registered alongside epic"
     )
+
+
+def test_every_marketplace_source_resolves_to_a_plugin_on_disk():
+    plugins = manifest(REPO_ROOT / ".claude-plugin" / "marketplace.json")["plugins"]
+
+    for plugin in plugins:
+        source = plugin["source"]
+        assert source.startswith("./"), (
+            f"{plugin['name']}: `source` must be a `./`-prefixed repo-relative path, "
+            f"got {source!r}"
+        )
+        directory = (REPO_ROOT / source).resolve()
+        assert directory.is_dir(), f"{plugin['name']}: {source} is not a directory"
+        assert (directory / ".claude-plugin" / "plugin.json").is_file(), (
+            f"{plugin['name']}: {source} carries no .claude-plugin/plugin.json"
+        )
+        assert manifest(directory / ".claude-plugin" / "plugin.json")["name"] == plugin["name"], (
+            f"{plugin['name']}: the catalog entry and {source}'s plugin manifest "
+            "must agree on the plugin name"
+        )
 
 
 def test_the_hook_decides_the_same_way_when_run_as_its_own_process(home, repo, capsys):
