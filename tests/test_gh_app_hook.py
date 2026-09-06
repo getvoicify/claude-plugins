@@ -6,6 +6,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -766,3 +767,25 @@ def test_writing_a_credential_helper_says_what_to_do_instead(home, repo, capsys)
     assert returncode == 2
     assert "GIT_CONFIG_GLOBAL" in stderr, "the operator needs to know which file this writes"
     assert str(gitconfig.gitconfig_path()) in stderr
+
+
+def test_a_broker_that_hangs_never_hangs_the_operators_command(
+        home, repo, capsys, monkeypatch):
+    monkeypatch.setattr(hook, "BROKER_TIMEOUT_SECONDS", 2, raising=False)
+    script = stub_broker(home, monkeypatch)
+    script.write_text("import time\ntime.sleep(300)\n", encoding="utf-8")
+    binaries, observed = stub_gh(home)
+    command = rewritten(capsys, payload("gh pr create", cwd=repo))
+
+    started = time.monotonic()
+    result = subprocess.run(
+        ["/bin/sh", "-c", command], cwd=str(repo),
+        env=dict(os.environ, PATH=f"{binaries}{os.pathsep}{os.environ['PATH']}"),
+        capture_output=True, text=True, timeout=30)
+    elapsed = time.monotonic() - started
+
+    assert result.returncode == 0, result.stderr
+    assert elapsed < 20, "a blackholed api.github.com must not hang the command forever"
+    assert observed.read_text(encoding="utf-8") == "<unset>", (
+        "no token in time means fall back, not wait"
+    )

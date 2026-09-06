@@ -31,6 +31,8 @@ BROKER_SCRIPT = pathlib.Path(__file__).resolve().parent / "broker.py"
 
 REMOTE_TIMEOUT_SECONDS = 10
 
+BROKER_TIMEOUT_SECONDS = 10
+
 REMOTE_PREFIXES = (
     "git@github.com:",
     "ssh://git@github.com/",
@@ -390,10 +392,22 @@ def token_export(owner, repo):
     minted literal so the token never reaches the transcript or the audit log,
     and the `unset` keeps the soft fallback: no installation, no token, and gh
     goes on using whatever credentials the operator already had.
+
+    The watchdog is what makes that fallback reachable: a blackholed
+    api.github.com — a captive portal, a dropped VPN — would otherwise leave the
+    substitution waiting forever, and with it the operator\'s whole gh command,
+    silently and with no output. `timeout(1)` is not on macOS, so the bound is
+    spelled in portable shell: background the broker, arm a sleeper that kills
+    it, and wait. The sleeper\'s output goes to /dev/null so it never holds the
+    substitution open.
     """
     call = " ".join(shlex.quote(part) for part in
                     (sys.executable, str(BROKER_SCRIPT), owner, repo))
-    return (f'export GH_TOKEN="$({call} 2>/dev/null)"; '
+    bounded = (f"{call} 2>/dev/null & __gh_app_broker=$!; "
+               f"{{ sleep {BROKER_TIMEOUT_SECONDS}; kill -9 $__gh_app_broker; }} "
+               ">/dev/null 2>&1 & __gh_app_timer=$!; "
+               "wait $__gh_app_broker; kill -9 $__gh_app_timer 2>/dev/null")
+    return (f'export GH_TOKEN="$({bounded})"; '
             '[ -n "$GH_TOKEN" ] || unset GH_TOKEN; ')
 
 
